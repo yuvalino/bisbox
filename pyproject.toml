@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bisbox"
+version = "0.0.1"
+description = "Python tools for Bohemia Interactive file formats: PBO, rapified configs, p3d, wrp and the addon build pipeline"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+makepbo = "bisbox.tools.makepbo:main"
+extractpbo = "bisbox.tools.extractpbo:main"
+rapify = "bisbox.tools.rapify:main"
+derap = "bisbox.tools.derap:main"
+pboproject = "bisbox.tools.pboproject:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
