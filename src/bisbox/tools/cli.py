@@ -18,7 +18,8 @@ USAGE = (
     'bisbox config path [FOLDER]\n'
     '    the config files bisbox would read for FOLDER (default: the current folder)\n'
     'bisbox config show [--config=FILE] [--no-config] [FOLDER]\n'
-    '    the settings a build of FOLDER starts from, and where each one comes from\n'
+    '    the settings a build of FOLDER starts from and where each one comes from,\n'
+    '    and what every check does: off, warn or error\n'
 )
 
 
@@ -69,7 +70,12 @@ def _config_show(args: Sequence[str], out: IO[str]) -> int:
     if not config.files:
         out.write('# no config file read: these are the built-in defaults\n')
     comments = {'build.' + key.name: config.source('build', key.name) for key in bbconfig.BUILD_KEYS}
-    out.write(bbconfig.format_toml({'build': build_values(settings, extras)}, comments))
+    for name, _bit, text in bbconfig.WARNINGS:
+        source = config.source('warnings', name)
+        comments['warnings.' + name] = text if source == bbconfig.DEFAULT else '%s  (%s)' % (text, source)
+    states = bbconfig.warning_states(*bbconfig.warning_masks(config.warnings))
+    out.write(bbconfig.format_toml({'build': build_values(settings, extras), 'warnings': states},
+                                   comments))
     return 0
 
 

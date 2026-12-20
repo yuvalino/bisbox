@@ -219,7 +219,6 @@ class BisFileIO:
         if self._dll is None:
             from .bisdll import warn_and_error_class
             flags = warn_and_error_class()
-            flags.set_hard_defaults()
         else:
             flags = self._dll.dll_get_warnings_and_errors()
         if flags.get_warnings_errors_or_both(3) & flag:

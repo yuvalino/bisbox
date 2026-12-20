@@ -11,6 +11,7 @@ import os
 import sys
 from typing import List, Optional
 
+from .. import config as bbconfig
 from ..depbo.rap import Rapify
 
 VERSION = 1.93
@@ -112,6 +113,7 @@ def _usage() -> int:
     _err(' +|-E Check File References\n')
     _err(' +|-L Lintcheck only (no save file)\n')
     _err(' +|-Y Rename cfgpatches\n')
+    _err('bisbox options:\n' + bbconfig.OPTIONS_USAGE)
     return 1
 
 
@@ -220,6 +222,11 @@ def _folder(rap: Rapify, folder: str, flags: int, callback) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = bbconfig.activate_from_command_line(args)
+    except bbconfig.ConfigError as error:
+        sys.stderr.write('%s\n' % error)
+        return 1
     state = {'pause': True}
     try:
         code = _run(args, state)

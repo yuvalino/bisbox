@@ -6,11 +6,10 @@ Holds ``BisDLL``, ``BisTools`` and ``warn_and_error_class``.
 from __future__ import annotations
 
 import enum
-import os
-import struct
 import sys
 from typing import Callable, Optional
 
+from .. import config as bbconfig
 from .strings import FileStringW
 
 __all__ = ['BisDLL', 'BisTools', 'warn_and_error_class', 'WarnFlags', 'WarnSelect', 'BisToolIndex',
@@ -65,36 +64,25 @@ class WarnSelect(enum.IntFlag):
     BOTH = 3
 
 
-_WARNING_DEFAULTS = 0x23F3FF65
-_ERROR_DEFAULTS = 0x100BE560
-_FLAGS_FILE = 'BisBox\\DePbo\\warning.flgs'
+_WARNING_DEFAULTS = bbconfig.WARNING_DEFAULTS
+_ERROR_DEFAULTS = bbconfig.ERROR_DEFAULTS
 _MASK64 = 0xFFFFFFFFFFFFFFFF
 
 
 class warn_and_error_class:
     """Which :class:`WarnFlags` are reported as warnings and which are errors.
 
-    The settings are shared by all the tools through the file
-    ``%LOCALAPPDATA%\\BisBox\\DePbo\\warning.flgs`` (three little-endian
-    64 bit words: warnings, errors, reserved).  A new object loads that file,
-    falling back to the built-in defaults.  Where ``LOCALAPPDATA`` is not set
-    the store is a per-process memory slot instead.
+    A new object takes the masks in force for this process: the ``[warnings]``
+    table of the config files plus what the running tool's command line set
+    (see :mod:`bisbox.config`).  Nothing is stored in the registry or in a
+    flags file.
     """
-
-    _memory_store: Optional[bytes] = None
 
     def __init__(self):
         self._warnings = 0
         self._errors = 0
         self._reserved = 0
         self.rw_warning_and_error_flags(True)
-
-    @staticmethod
-    def _flags_path() -> Optional[str]:
-        base = os.environ.get('LOCALAPPDATA')
-        if not base:
-            return None
-        return FileStringW().fs_format_folder_and_file(base, _FLAGS_FILE)
 
     def get_warning_flag_defaults(self) -> int:
         return _WARNING_DEFAULTS
@@ -107,37 +95,12 @@ class warn_and_error_class:
         self._errors = self.get_error_flag_defaults()
 
     def rw_warning_and_error_flags(self, read: bool) -> bool:
-        """Load (``read``) or save the flags.  ``False`` when that fails; a failed load sets the defaults."""
-        path = self._flags_path()
-        if not read:
-            blob = struct.pack('<3Q', self._warnings & _MASK64, self._errors & _MASK64,
-                               self._reserved & _MASK64)
-            if path is None:
-                type(self)._memory_store = blob
-                return True
-            fs = FileStringW(path)
-            fs.fs_mkdir(fs.fs_ExtractDriveAndPath())
-            try:
-                with open(os.fspath(fs), 'wb') as handle:
-                    handle.write(blob)
-                return True
-            except OSError as exc:
-                sys.stderr.write('cannot write hard flags file\n%s\n%s\n' % (path, exc.strerror))
-                return False
-        blob = None
-        if path is None:
-            blob = type(self)._memory_store
+        """``read``: take the masks in force again.  Otherwise put this object's masks in
+        force for the rest of the process (they are not written anywhere)."""
+        if read:
+            self._warnings, self._errors = bbconfig.active_warning_masks()
         else:
-            try:
-                with open(os.fspath(FileStringW(path)), 'rb') as handle:
-                    blob = handle.read(24)
-            except OSError:
-                blob = None
-        if blob is None:
-            self.set_hard_defaults()
-            return False
-        if len(blob) == 24:
-            self._warnings, self._errors, self._reserved = struct.unpack('<3Q', blob)
+            bbconfig.set_active_masks(self._warnings & _MASK64, self._errors & _MASK64)
         return True
 
     def get_warnings_errors_or_both(self, which: int = WarnSelect.BOTH) -> int:

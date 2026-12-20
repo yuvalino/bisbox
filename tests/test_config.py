@@ -285,3 +285,155 @@ def test_format_toml_escapes_and_round_trips(tmp_path):
     text = bbconfig.format_toml({'build': table})
     import tomllib
     assert tomllib.loads(text) == {'build': table}
+
+
+# --------------------------------------------------------------------------- [warnings]
+
+def test_warning_names_cover_the_warn_flags():
+    from bisbox.depbo.bisdll import WarnFlags
+    bits = {bit for _name, bit, _help in bbconfig.WARNINGS}
+    named = {int(flag) for flag in WarnFlags if flag.name not in ('UNKNOWN_4000', 'UNKNOWN_800000',
+                                                                  'UNKNOWN_1000000')}
+    assert bits == named and len(bits) == len(bbconfig.WARNINGS)
+    assert all(name == name.lower() and help_ for name, _bit, help_ in bbconfig.WARNINGS)
+
+
+def test_masks_and_states_round_trip_the_defaults():
+    assert bbconfig.warning_masks() == (0x23F3FF65, 0x100BE560)
+    states = bbconfig.warning_states()
+    assert states['cutscenes'] == 'error' and states['binarize_errors'] == 'error'
+    assert states['lod_properties'] == 'warn' and states['upper_case_reserved'] == 'off'
+    assert bbconfig.warning_masks(states) == (0x23F3FF65, 0x100BE560)
+
+
+def test_states_change_exactly_their_bit():
+    warnings, errors = bbconfig.warning_masks({'cutscenes': 'off', 'binarize_errors': 'warn',
+                                               'upper_case_reserved': 'error'})
+    assert errors == (0x100BE560 & ~0x10000 & ~0x80000) | 0x4000000
+    assert warnings == (0x23F3FF65 & ~0x10000) | 0x80000
+    # the flags pboProject's own dialog was left with on a machine that builds DayZ terrains:
+    # cutscenes off, binarize errors reported only
+    states = bbconfig.warning_states(0x27F81A03, 0x1002E560)
+    assert states['cutscenes'] == 'off' and states['binarize_errors'] == 'warn'
+    with pytest.raises(bbconfig.ConfigError):
+        bbconfig.warning_masks({'nope': 'off'})
+    with pytest.raises(bbconfig.ConfigError):
+        bbconfig.warning_masks({'cutscenes': 'loud'})
+
+
+def test_warnings_table_merges_like_build(home, tmp_path):
+    user = user_file(home, '[warnings]\ncutscenes = "off"\nbad_sha = "warn"\n')
+    project = write(str(tmp_path / 'bisbox.toml'), '[warnings]\ncutscenes = "warn"\n')
+    config = bbconfig.load(start=str(tmp_path))
+    assert config.warnings == {'cutscenes': 'warn', 'bad_sha': 'warn'}
+    assert config.source('warnings', 'cutscenes') == project
+    assert config.source('warnings', 'bad_sha') == user
+
+
+@pytest.mark.parametrize('text, message', [
+    ('[warnings]\nno_such = "off"\n', 'unknown warning no_such'),
+    ('[warnings]\ncutscenes = "loud"\n', 'cutscenes must be "off", "warn" or "error"'),
+    ('[warnings]\ncutscenes = true\n', 'cutscenes must be "off", "warn" or "error"'),
+])
+def test_bad_warnings_are_refused(home, tmp_path, text, message):
+    write(str(tmp_path / 'bisbox.toml'), text)
+    with pytest.raises(bbconfig.ConfigError) as error:
+        bbconfig.load(start=str(tmp_path))
+    assert message in str(error.value)
+
+
+def test_library_use_reads_the_user_file_once(home):
+    user_file(home, '[warnings]\ncutscenes = "off"\n')
+    assert bbconfig.active_warning_masks()[1] & 0x10000 == 0
+    bbconfig.set_active_warnings({})
+    assert bbconfig.active_warning_masks() == (0x23F3FF65, 0x100BE560)
+
+
+def test_split_options_takes_only_its_own(home):
+    rest, explicit, use_files, states = bbconfig.split_options(
+        ['-P', '--warn=cutscenes,bad-sha', 'file.cpp', '--ignore=notice', '--error=Town_Names',
+         '--plan', '+W', '--no-config', '--warning'])
+    assert rest == ['-P', 'file.cpp', '--plan', '+W', '--warning']
+    assert (explicit, use_files) == ('', False)
+    assert states == {'cutscenes': 'warn', 'bad_sha': 'warn', 'notice': 'off', 'town_names': 'error'}
+    assert bbconfig.split_options(['--config=x.toml'])[1:3] == ('x.toml', True)
+    for bad in ('--warn=', '--warn=nope', '--config='):
+        with pytest.raises(bbconfig.ConfigError):
+            bbconfig.split_options([bad])
+
+
+def test_tool_command_line_puts_warnings_in_force(home, tmp_path):
+    write(str(tmp_path / 'bisbox.toml'), '[warnings]\ncutscenes = "off"\nbad_sha = "off"\n')
+    source = write(str(tmp_path / 'sub' / 'config.cpp'), '')
+    rest = bbconfig.activate_from_command_line(['-P', source, '--error=bad_sha'])
+    assert rest == ['-P', source]
+    states = bbconfig.warning_states(*bbconfig.active_warning_masks())
+    assert states['cutscenes'] == 'off' and states['bad_sha'] == 'error'
+    bbconfig.activate_from_command_line(['-P', source, '--no-config'])
+    assert bbconfig.active_warning_masks() == (0x23F3FF65, 0x100BE560)
+
+
+WORLD = '''
+class CfgPatches { class my_world { units[] = {}; weapons[] = {}; requiredVersion = 0.1;
+    requiredAddons[] = {}; }; };
+class CfgWorlds { class DefaultWorld {}; class my: DefaultWorld {
+    worldName = "\\my\\world\\my.wrp"; minTreesInForestSquare = 3; minRocksInRockSquare = 3;
+    cutscenes[] = {"intro"}; }; };
+'''
+
+
+def rapify_world(tmp_path, *options):
+    from bisbox.tools import rapify
+    source = write(str(tmp_path / 'world' / 'config.cpp'), WORLD)
+    return rapify.main(['-P', *options, source, str(tmp_path / 'world' / 'config.bin')])
+
+
+def test_rapify_stops_on_cutscenes_unless_told_otherwise(home, tmp_path, capsys):
+    assert rapify_world(tmp_path) != 0
+    assert 'do not put cutscenes in your pbo' in capsys.readouterr().err
+    assert rapify_world(tmp_path, '--warn=cutscenes') == 0
+    assert 'do not put cutscenes in your pbo' in capsys.readouterr().err
+    assert rapify_world(tmp_path, '--ignore=cutscenes') == 0
+    assert 'do not put cutscenes in your pbo' not in capsys.readouterr().err
+    write(str(tmp_path / 'bisbox.toml'), '[warnings]\ncutscenes = "off"\n')
+    assert rapify_world(tmp_path) == 0
+    assert rapify_world(tmp_path, '--error=cutscenes') != 0
+    assert rapify_world(tmp_path, '--no-config') != 0
+    capsys.readouterr()
+    assert rapify_world(tmp_path, '--warn=nope') == 1
+    assert 'unknown warning nope' in capsys.readouterr().err
+
+
+def test_pboproject_command_line_warnings(home, tmp_path):
+    write(str(tmp_path / 'bisbox.toml'), '[warnings]\ncutscenes = "off"\nbad_sha = "warn"\n')
+    cmd = pp.read_command_line([str(tmp_path), '--error=bad_sha', '--warn=binarize_errors', '-P'],
+                               check_paths=False)
+    assert cmd.warnings == {'cutscenes': 'off', 'bad_sha': 'error', 'binarize_errors': 'warn'}
+    assert cmd.settings.m_warnings == 1                 # -W is its own, unrelated switch
+    with pytest.raises(pp.CommandLineError):
+        pp.read_command_line([str(tmp_path), '--warn=nope'], check_paths=False)
+
+
+def test_pboproject_masks_follow_the_warnings_in_force(home, tmp_path):
+    bbconfig.set_active_warnings({'cutscenes': 'off', 'binarize_errors': 'warn'})
+    project = pp.PboProject(settings=Settings(), out=io.StringIO())
+    assert not (project.warning_mask | project.error_mask) & pp.WARN_CUTSCENES_EXIST
+    assert project.warning_mask & pp.WARN_BINARISE_ERRORS
+    assert not project.error_mask & pp.WARN_BINARISE_ERRORS
+    assert project.warn_or_error(pp.WARN_CUTSCENES_EXIST, 'x') is False
+    assert project.warn_or_error(pp.WARN_BINARISE_ERRORS, 'x') is False
+    bbconfig.set_active_warnings({})
+    assert pp.PboProject(settings=Settings(), out=io.StringIO()).warn_or_error(
+        pp.WARN_CUTSCENES_EXIST, 'x') is True
+
+
+def test_config_show_lists_every_warning(home, tmp_path):
+    project = write(str(tmp_path / 'bisbox.toml'), '[warnings]\ncutscenes = "off"\n')
+    code, text = run_cli('config', 'show', str(tmp_path))
+    assert code == 0 and '[warnings]' in text
+    lines = {line.split(' = ')[0].strip(): line for line in text.splitlines() if ' = ' in line}
+    assert 'cutscenes = "off"' in lines['cutscenes'] and project in lines['cutscenes']
+    assert 'binarize_errors = "error"' in lines['binarize_errors']
+    assert all(name in lines for name, _bit, _help in bbconfig.WARNINGS)
+    shown = write(str(tmp_path / 'shown' / 'bisbox.toml'), text)
+    assert bbconfig.load(start=os.path.dirname(shown)).warnings['cutscenes'] == 'off'

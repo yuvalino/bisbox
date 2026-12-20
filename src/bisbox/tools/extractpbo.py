@@ -11,6 +11,7 @@ import os
 import sys
 from typing import List, Optional, Sequence, TextIO
 
+from .. import config as bbconfig
 from ..depbo.pbo import DePbo, PboExtractOptions
 from .makepbo import _banner, _make_dll, _pause
 
@@ -127,6 +128,11 @@ def _pbo_list(path: str, out: TextIO) -> List[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args: List[str] = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = bbconfig.activate_from_command_line(args)
+    except bbconfig.ConfigError as error:
+        sys.stderr.write('%s\n' % error)
+        return 1
     out, err = sys.stdout, sys.stderr
     cfg = _Settings()
     dll = _make_dll()

@@ -11,6 +11,7 @@ import os
 import sys
 from typing import List, Optional, Sequence, TextIO
 
+from .. import config as bbconfig
 from ..depbo.pbo import DePbo, PboMakeOptions
 
 __all__ = ['main', 'EXE_NAME', 'EXE_VERSION']
@@ -158,6 +159,11 @@ def _pause(err: TextIO) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args: List[str] = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = bbconfig.activate_from_command_line(args)
+    except bbconfig.ConfigError as error:
+        sys.stderr.write('%s\n' % error)
+        return 1
     out, err = sys.stdout, sys.stderr
     state = {'pause': True}
     try:
@@ -166,6 +172,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         err.write('Syntax: %s [+|-option(s)] pbofolder [FolderAndOrFile[.pbo|.ebo|.xbo|.ifa]]\n'
                   % EXE_NAME)
         err.write(_USAGE)
+        err.write('bisbox options:\n' + bbconfig.OPTIONS_USAGE)
         result = 1
     except KeyboardInterrupt:
         err.write('user cancelled')

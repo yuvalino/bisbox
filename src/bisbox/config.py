@@ -25,6 +25,17 @@ The ``[build]`` table holds what the ``pboproject`` command builds with::
     properties = { product = "dayz ugc" }
 
 A relative path in a file is taken from the folder that file is in.
+
+The ``[warnings]`` table says what each check of the tools does when it finds
+something: ``"off"`` (say nothing), ``"warn"`` (say it and carry on) or
+``"error"`` (say it and stop).  The names are in :data:`WARNINGS`::
+
+    [warnings]
+    cutscenes = "off"
+    binarize_errors = "warn"
+
+Every tool obeys it, and each takes ``--warn=NAMES``, ``--error=NAMES`` and
+``--ignore=NAMES`` (comma separated) to set states for one run.
 """
 
 from __future__ import annotations
@@ -37,6 +48,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 __all__ = [
     'ConfigError', 'Config', 'BuildKey', 'BUILD_KEYS', 'ENGINES', 'PROJECT_FILE', 'DEFAULT',
     'COMMAND_LINE', 'user_config_path', 'find_project_config', 'load_file', 'load', 'format_toml',
+    'WARNINGS', 'WARNING_STATES', 'WARNING_DEFAULTS', 'ERROR_DEFAULTS', 'warning_masks',
+    'warning_states', 'parse_warning_names', 'set_active_warnings', 'set_active_masks',
+    'active_warning_masks', 'split_options', 'activate_from_command_line', 'OPTIONS_USAGE',
 ]
 
 PROJECT_FILE = 'bisbox.toml'
@@ -126,8 +140,45 @@ BUILD_KEYS: Tuple[BuildKey, ...] = (
 
 _BUILD_BY_NAME = {key.name: key for key in BUILD_KEYS}
 
-#: table name -> its known keys (None: any key, checked by whoever owns the table)
-_TABLES: Dict[str, Optional[Iterable[str]]] = {'build': _BUILD_BY_NAME}
+#: (name, bit, what it reports): the checks of the tools.  The bits are those of
+#: ``bisbox.depbo.bisdll.WarnFlags``.
+WARNINGS: Tuple[Tuple[str, int, str], ...] = (
+    ('macro_trailing_semicolon', 0x00000001, 'a macro ends in ; that belongs in each caller'),
+    ('define_not_upper_case', 0x00000004, 'a #define is not FULL_UPPER_CASE; an unused macro argument'),
+    ('unnecessary_hash_hash', 0x00000010, 'a leading or trailing ## that joins nothing'),
+    ('notice', 0x00000020, 'general notices of the config reader'),
+    ('unquoted_spaces', 0x00000040, 'a string with unquoted spaces or a missing semicolon'),
+    ('quadtree_uncompressed', 0x00000100, 'wrp: a quadtree is uncompressed'),
+    ('bisign_obsolete', 0x00000200, 'a key or signature of an obsolete type'),
+    ('odol_residual', 0x00000400, 'p3d: residue bytes after the model'),
+    ('odol_duplicated_lod', 0x00000800, 'p3d: duplicated physical lods'),
+    ('lod_properties', 0x00001000, 'p3d: odd lod properties or named selections'),
+    ('unknown_map_icon', 0x00002000, 'p3d: unknown map icon type'),
+    ('bad_sha', 0x00008000, 'pbo: the checksum does not match'),
+    ('cutscenes', 0x00010000, 'a terrain with cutscenes: a mission beside the wrp, or cutscenes[]'),
+    ('bad_mapinfo_size', 0x00020000, 'wrp: the map info size is wrong'),
+    ('prefix_deprecated', 0x00040000, 'a $PBOPREFIX$ file without an extension'),
+    ('binarize_errors', 0x00080000, 'the binarize log has the word "error" in it'),
+    ('binarize_warnings', 0x00100000, 'the binarize log has the word "warning" in it'),
+    ('dewss_warnings', 0x00200000, 'sound: the stated size does not match the file'),
+    ('source_folder', 0x00400000, 'a "source" folder inside the addon'),
+    ('spurious_bone', 0x02000000, 'a skeleton class lacks a bone of the rtm'),
+    ('upper_case_reserved', 0x04000000, 'a FULL_UPPER_CASE name that is not a #define'),
+    ('town_names', 0x08000000, 'a world with fewer than five named locations'),
+    ('damage_rvmats', 0x10000000, 'problems in a damage class of materials'),
+    ('prefix_override', 0x20000000, 'a prefix file that states a different prefix'),
+)
+
+WARNING_STATES = ('off', 'warn', 'error')
+
+#: the built-in masks: what is reported, and what also stops
+WARNING_DEFAULTS = 0x23F3FF65
+ERROR_DEFAULTS = 0x100BE560
+
+_WARNING_BIT = {name: bit for name, bit, _help in WARNINGS}
+
+#: table name -> its known keys
+_TABLES: Dict[str, Iterable[str]] = {'build': _BUILD_BY_NAME, 'warnings': _WARNING_BIT}
 
 
 @dataclass
@@ -135,11 +186,13 @@ class Config:
     """The merged config files.
 
     ``build``    the ``[build]`` table: key -> value, paths already absolute
-    ``sources``  ``'build.<key>'`` -> the file that set it
+    ``warnings`` the ``[warnings]`` table: name -> ``'off'``, ``'warn'`` or ``'error'``
+    ``sources``  ``'build.<key>'`` or ``'warnings.<name>'`` -> the file that set it
     ``files``    the files that were read, in the order they were applied
     """
 
     build: Dict[str, Any] = field(default_factory=dict)
+    warnings: Dict[str, str] = field(default_factory=dict)
     sources: Dict[str, str] = field(default_factory=dict)
     files: List[str] = field(default_factory=list)
 
@@ -231,6 +284,11 @@ def load_file(path: str) -> Dict[str, Dict[str, Any]]:
                 if name not in _BUILD_BY_NAME:
                     raise ConfigError('unknown key %s in [build]' % name, path)
                 value = _check_build_value(_BUILD_BY_NAME[name], value, path)
+            elif table == 'warnings':
+                if name not in _WARNING_BIT:
+                    raise ConfigError('unknown warning %s (bisbox config show lists them)' % name, path)
+                if value not in WARNING_STATES:
+                    raise ConfigError('[warnings] %s must be "off", "warn" or "error"' % name, path)
             tables[table][name] = value
     return tables
 
@@ -265,7 +323,122 @@ def load(start: Optional[str] = None, explicit: Optional[str] = None, use_files:
                 value = {**config.build.get(name, {}), **value}
             config.build[name] = value
             config.sources['build.' + name] = path
+        for name, state in tables.get('warnings', {}).items():
+            config.warnings[name] = state
+            config.sources['warnings.' + name] = path
     return config
+
+
+# --------------------------------------------------------------------------- warnings
+
+def warning_masks(states: Optional[Dict[str, str]] = None) -> Tuple[int, int]:
+    """(warning bits, error bits) of the built-in defaults with ``states`` (name ->
+    ``'off'``, ``'warn'`` or ``'error'``) applied.  A check is reported when its bit is in
+    either mask and stops the tool when it is in the error mask."""
+    warnings, errors = WARNING_DEFAULTS, ERROR_DEFAULTS
+    for name, state in (states or {}).items():
+        if name not in _WARNING_BIT:
+            raise ConfigError('unknown warning %s' % name)
+        if state not in WARNING_STATES:
+            raise ConfigError('warning %s must be "off", "warn" or "error"' % name)
+        bit = _WARNING_BIT[name]
+        if state == 'error':
+            errors |= bit
+        else:
+            errors &= ~bit
+            warnings = warnings | bit if state == 'warn' else warnings & ~bit
+    return warnings, errors
+
+
+def warning_states(warnings: int = WARNING_DEFAULTS, errors: int = ERROR_DEFAULTS) -> Dict[str, str]:
+    """The state of every named check under these masks."""
+    return {name: 'error' if errors & bit else 'warn' if warnings & bit else 'off'
+            for name, bit, _help in WARNINGS}
+
+
+def parse_warning_names(text: str, state: str) -> Dict[str, str]:
+    """``'a,b'`` -> ``{'a': state, 'b': state}``; an unknown name raises :class:`ConfigError`."""
+    names = [name.strip().lower().replace('-', '_') for name in text.split(',') if name.strip()]
+    if not names:
+        raise ConfigError('a comma separated list of warning names is wanted')
+    for name in names:
+        if name not in _WARNING_BIT:
+            raise ConfigError('unknown warning %s (bisbox config show lists them)' % name)
+    return {name: state for name in names}
+
+
+#: the masks every tool of this process works with; None: not decided yet
+_active_masks: Optional[Tuple[int, int]] = None
+
+
+def set_active_warnings(states: Optional[Dict[str, str]]) -> None:
+    """Make ``states`` on top of the defaults what the tools report and stop on from
+    here on.  ``None`` forgets it: the next use reads the user config file again."""
+    global _active_masks
+    _active_masks = None if states is None else warning_masks(states)
+
+
+def set_active_masks(warnings: int, errors: int) -> None:
+    global _active_masks
+    _active_masks = (warnings, errors)
+
+
+def active_warning_masks() -> Tuple[int, int]:
+    """(warning bits, error bits) in force.  A tool sets them from its config files and
+    command line (:func:`activate_from_command_line`); when bisbox is imported, with nothing set,
+    they come from the ``[warnings]`` table of the user config file."""
+    global _active_masks
+    if _active_masks is None:
+        _active_masks = warning_masks(load().warnings)
+    return _active_masks
+
+
+# --------------------------------------------------------------------------- command lines
+
+_STATE_OF_OPTION = {'warn': 'warn', 'error': 'error', 'ignore': 'off'}
+
+OPTIONS_USAGE = (
+    '--warn=NAMES        report these checks and carry on (comma separated names;\n'
+    '                    "bisbox config show" lists them)\n'
+    '--error=NAMES       report these checks and stop\n'
+    '--ignore=NAMES      do not report these checks\n'
+    '--config=FILE       read this config file in place of the user file and bisbox.toml\n'
+    '--no-config         read no config file: built-in defaults and this command line only\n'
+)
+
+
+def split_options(argv: Iterable[str]) -> Tuple[List[str], str, bool, Dict[str, str]]:
+    """Take the options of :data:`OPTIONS_USAGE` out of a command line: (what is left,
+    the ``--config`` file, whether config files are read, name -> state).  Anything else,
+    the tools' own ``+``/``-`` options included, is left as it is."""
+    rest: List[str] = []
+    explicit, use_files, states = '', True, {}
+    for arg in argv:
+        name, has_value, value = arg[2:].partition('=') if arg.startswith('--') else ('', '', '')
+        name = name.lower()
+        if name == 'config':
+            if not value:
+                raise ConfigError('--config=FILE needs a file name')
+            explicit, use_files = value, True
+        elif name == 'no-config' and not has_value:
+            explicit, use_files = '', False
+        elif name in _STATE_OF_OPTION:
+            states.update(parse_warning_names(value, _STATE_OF_OPTION[name]))
+        else:
+            rest.append(arg)
+    return rest, explicit, use_files, states
+
+
+def activate_from_command_line(argv: Iterable[str]) -> List[str]:
+    """For a command line tool: read the config files its command line asks for, put their
+    ``[warnings]`` and the command line's ``--warn``/``--error``/``--ignore`` in force, and
+    return the command line without bisbox's own options.  The project file is looked for
+    from the first file or folder named."""
+    rest, explicit, use_files, states = split_options(argv)
+    start = next((arg for arg in rest if arg and arg[0] not in '+-'), None)
+    config = load(start=start, explicit=explicit or None, use_files=use_files)
+    set_active_warnings({**config.warnings, **states})
+    return rest
 
 
 # --------------------------------------------------------------------------- writing

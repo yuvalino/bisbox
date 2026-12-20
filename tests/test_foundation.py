@@ -908,13 +908,14 @@ def test_warning_flags(tmp_path):
     flags.set_warning_flag(WarnFlags.UPPER_CASE_RESERVED)
     flags.set_error_flag(WarnFlags.TOWN_NAMES)
     flags.clr_error_flag(WarnFlags.BAD_SHA)
-    assert flags.rw_warning_and_error_flags(False) is True
-    path = tmp_path / 'appdata' / 'BisBox' / 'DePbo' / 'warning.flgs'
-    assert path.stat().st_size == 24
-    warnings, errors, reserved = struct.unpack('<3Q', path.read_bytes())
-    assert warnings == (0x23F3FF65 & ~1) | 0x4000000 and errors == (0x100BE560 | 0x8000000) & ~0x8000
+    warnings = (0x23F3FF65 & ~1) | 0x4000000
+    errors = (0x100BE560 | 0x8000000) & ~0x8000
+    assert flags.get_warnings_errors_or_both(1) == warnings and flags.get_warnings_errors_or_both(2) == errors
+    assert warn_and_error_class().get_warnings_errors_or_both(2) == 0x100BE560   # one object's changes are its own
 
-    again = warn_and_error_class()                                     # a new object picks the file up
+    assert flags.rw_warning_and_error_flags(False) is True             # put in force for the process
+    assert not (tmp_path / 'appdata' / 'BisBox').exists()              # never a flags file
+    again = warn_and_error_class()
     assert again.get_warnings_errors_or_both(1) == warnings and again.get_warnings_errors_or_both(2) == errors
     again.set_hard_defaults()
     assert again.get_warnings_errors_or_both(2) == 0x100BE560
@@ -922,14 +923,18 @@ def test_warning_flags(tmp_path):
     assert WarnFlags.BAD_SHA == 0x8000 and WarnFlags.PREFIX_DEPRECATED == 0x40000
 
 
-def test_warning_flags_without_appdata(monkeypatch):
-    monkeypatch.delenv('LOCALAPPDATA')
-    monkeypatch.setattr(warn_and_error_class, '_memory_store', None)
-    flags = warn_and_error_class()
-    assert flags.rw_warning_and_error_flags(True) is False             # nothing stored: defaults
-    flags.set_error_flag(1)
-    assert flags.rw_warning_and_error_flags(False) is True
-    assert warn_and_error_class().get_warnings_errors_or_both(2) == 0x100BE560 | 1
+def test_warning_flags_come_from_the_config(tmp_path, monkeypatch):
+    from bisbox import config as bbconfig
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    (tmp_path / 'bisbox').mkdir()
+    (tmp_path / 'bisbox' / 'config.toml').write_text('[warnings]\ncutscenes = "off"\nbad_sha = "warn"\n')
+    bbconfig.set_active_warnings(None)
+    flags = BisDLL().dll_get_warnings_and_errors()                     # the user file, read on first use
+    assert not flags.get_warnings_errors_or_both(3) & WarnFlags.CUTSCENES_EXIST
+    assert flags.get_warnings_errors_or_both(1) & WarnFlags.BAD_SHA
+    assert not flags.get_warnings_errors_or_both(2) & WarnFlags.BAD_SHA
+    bbconfig.set_active_warnings({'cutscenes': 'error'})               # what a tool does at start-up
+    assert warn_and_error_class().get_warnings_errors_or_both(2) & WarnFlags.CUTSCENES_EXIST
 
 
 def test_bistools(tmp_path):

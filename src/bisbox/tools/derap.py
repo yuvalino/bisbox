@@ -12,6 +12,7 @@ import os
 import sys
 from typing import List, Optional
 
+from .. import config as bbconfig
 from ..depbo.rap import DeRap
 from .rapify import _err, banner, pause
 
@@ -116,6 +117,11 @@ def _run(args: List[str], state: dict) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = bbconfig.activate_from_command_line(args)
+    except bbconfig.ConfigError as error:
+        sys.stderr.write('%s\n' % error)
+        return 1
     state = {'pause': True}
     try:
         code = _run(args, state)

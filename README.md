@@ -81,6 +81,7 @@ Extra switches:
 | `--strict` / `--tolerant` | Stop, or carry on, when an already-binarised model cannot be read (default: tolerant) |
 | `--config=FILE` | Read this config file in place of the user file and `bisbox.toml` |
 | `--no-config` | Read no config file |
+| `--warn=NAMES`, `--error=NAMES`, `--ignore=NAMES` | What a check does for this run, see [Warnings](#warnings) |
 
 ## Configuration
 
@@ -142,6 +143,41 @@ file it came from; `bisbox config path [folder]` prints which files are read.
 
 Also: `temp`, `project_drive`, `shrink_p3d`, `ignore_bis_p3ds`, `strip_binlog`,
 `source_folder_is_error`, `skeleton`, `app_id`.
+
+### Warnings
+
+Each check the tools make has a name and one of three states: `"off"` (say
+nothing), `"warn"` (say it and carry on) or `"error"` (say it and stop). The
+defaults are strict. Change them in the `[warnings]` table of a config file:
+
+```toml
+[warnings]
+cutscenes = "off"
+binarize_errors = "warn"
+```
+
+or for one run, with comma separated names:
+
+```
+pboproject -P --ignore=cutscenes --warn=binarize_errors P:\my\terrain
+rapify -P --warn=cutscenes config.cpp
+```
+
+All five tools read the table and take `--warn=`, `--error=`, `--ignore=`,
+`--config=` and `--no-config`. This is separate from the tools' own `-W`
+option.
+
+`bisbox config show` lists every check with its state. The ones a build most
+often meets:
+
+| Name | Default | Reported when |
+|---|---|---|
+| `cutscenes` | error | a terrain has a `mission.sqm` beside the `.wrp`, or a non-empty `cutscenes[]` |
+| `binarize_errors` | error | the binarize log contains the word "error" |
+| `binarize_warnings` | warn | the binarize log contains the word "warning" |
+| `lod_properties` | warn | a model has odd LOD properties or named selections |
+| `town_names` | off | a world has fewer than five named locations |
+| `bad_sha` | error | a PBO's checksum does not match |
 
 ## Formats
 

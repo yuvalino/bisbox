@@ -2977,9 +2977,7 @@ EXTRA_USAGE = (
     '                    them from the project drive, their addon is not built first\n'
     '--plan              dry run: say what would be done, change nothing (--plan=full lists\n'
     '                    every file)\n'
-    '--config=FILE       read this config file in place of the user file and bisbox.toml\n'
-    '--no-config         read no config file: built-in defaults and this command line only\n'
-)
+) + bbconfig.OPTIONS_USAGE
 
 # the rest of an option's long name, skipped when present ("-Noisy", "+Clean", ...)
 _LONG_TAIL = {'O': 'bfuscate', '!': 'bfuscate', 'A': 'ppid', 'B': 'inarise', 'C': 'lean',
@@ -3009,6 +3007,9 @@ class CommandLine:
     plan: str = ''            # '' build, 'summary' or 'full': dry run
     config_file: str = ''     # --config=FILE
     no_config: bool = False   # --no-config
+    #: check name -> 'off', 'warn' or 'error': --ignore, --warn, --error (and, from
+    #: read_command_line, the [warnings] tables under them)
+    warnings: Dict[str, str] = field(default_factory=dict)
 
 
 def _parse_extra_option(arg: str, cmd: CommandLine, check_paths: bool) -> None:
@@ -3050,6 +3051,12 @@ def _parse_extra_option(arg: str, cmd: CommandLine, check_paths: bool) -> None:
     elif name == 'no-config':
         flag()
         cmd.config_file, cmd.no_config = '', True
+    elif name in ('warn', 'error', 'ignore'):
+        try:
+            cmd.warnings.update(bbconfig.parse_warning_names(
+                value, 'off' if name == 'ignore' else name))
+        except bbconfig.ConfigError as error:
+            raise CommandLineError('--%s: %s\n' % (name, error)) from None
     elif name == 'plan':
         if value.lower() not in ('', 'full', 'summary'):
             raise CommandLineError('--plan or --plan=full is wanted\n')
@@ -3206,14 +3213,17 @@ def _config_arguments(argv: Sequence[str]) -> Tuple[str, str, bool]:
 def read_command_line(argv: Sequence[str], check_paths: bool = True,
                       extras: Optional[Extras] = None) -> CommandLine:
     """The command line on top of the config files: built-in defaults, then the user file,
-    then the ``bisbox.toml`` of the source folder, then ``argv``.  Raises
+    then the ``bisbox.toml`` of the source folder, then ``argv``; ``warnings`` of the result
+    is the ``[warnings]`` tables with ``--warn``, ``--error`` and ``--ignore`` on top.  Raises
     :class:`bisbox.config.ConfigError` for a bad config file."""
     settings, extras = Settings(), extras.copy() if extras is not None else Extras()
     source, config_file, no_config = _config_arguments(argv)
     config = bbconfig.load(start=source or None, explicit=config_file or None,
                            use_files=not no_config)
     apply_config(config, settings, extras)
-    return parse_command_line(argv, settings, check_paths=check_paths, extras=extras)
+    cmd = parse_command_line(argv, settings, check_paths=check_paths, extras=extras)
+    cmd.warnings = {**config.warnings, **cmd.warnings}
+    return cmd
 
 
 def format_plan(plan: BuildPlan, full: bool = False, sample: int = 8) -> str:
@@ -3294,6 +3304,10 @@ def main(argv: Optional[Sequence[str]] = None, **project_args: Any) -> int:
         return 1
     for message in cmd.messages:
         out.write(message + '\n')
+    if settings is None or cmd.warnings:
+        # what every engine of this run reports and stops on (an explicit ``settings``
+        # means no config files: then only the command line's own choices count)
+        bbconfig.set_active_warnings(cmd.warnings)
     project = PboProject(settings=cmd.settings, extras=cmd.extras, **project_args)
     project.set_source(cmd.source, use_folder_name_as_label=not cmd.label_given)
     if cmd.plan:

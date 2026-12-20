@@ -2146,14 +2146,6 @@ class RapTextReader:
 
 
 def load_warning_flags() -> Tuple[int, int]:
-    """(warning bits, error bits): the user's saved DePbo flags or defaults."""
-    base = os.environ.get('LOCALAPPDATA')
-    if base:
-        try:
-            with open(os.path.join(base, 'BisBox', 'DePbo', 'warning.flgs'), 'rb') as fh:
-                raw = fh.read(24)
-            if len(raw) >= 16:
-                return struct.unpack('<QQ', raw[:16])
-        except OSError:
-            pass
-    return WARNING_DEFAULTS, ERROR_DEFAULTS
+    """(warning bits, error bits) in force: see :func:`bisbox.config.active_warning_masks`."""
+    from .. import config as bbconfig
+    return bbconfig.active_warning_masks()
