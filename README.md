@@ -118,7 +118,9 @@ or from inside that folder just:
 bisbox build
 ```
 
-`bisbox build` takes the same options as `pboproject` and never pauses. The
+From anywhere else, `bisbox -C P:\my\terrain build` does the same: `-C` works as
+in git and goes before the command. `bisbox build` takes the same options as
+`pboproject` and never pauses. The
 folder need not be opened through the project drive: when `P:` is a `subst` of a
 real folder and you are in that real folder, the addon is found on `P:` through
 its prefix file.

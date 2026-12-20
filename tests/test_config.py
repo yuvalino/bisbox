@@ -505,3 +505,26 @@ def test_build_runs_pboproject_on_the_current_folder(home, tmp_path, monkeypatch
     assert code == 1 and 'one folder at most' in text
     code, text = run_cli('build', str(tmp_path / 'nope'))
     assert code == 1 and 'no such folder' in text
+
+
+def test_dash_c_runs_the_command_in_another_folder(home, tmp_path, monkeypatch):
+    drive = tmp_path / 'P'
+    addon = drive / 'my' / 'addon'
+    addon.mkdir(parents=True)
+    write(str(addon / 'bisbox.toml'), '[build]\nengine = "dayz"\nproject_drive = %s\n'
+          % bbconfig.format_toml({'x': {'v': str(drive)}}).split(' = ')[1].strip())
+    calls = []
+    monkeypatch.setattr(pp, 'main', lambda argv, **kwargs: calls.append(list(argv)) or 0)
+    monkeypatch.chdir(tmp_path)                         # restored after the test
+    assert run_cli('-C', str(addon), 'build')[0] == 0
+    monkeypatch.chdir(tmp_path)
+    assert run_cli('-C', str(drive), '-C', 'my', '-C', 'addon', 'build', '-C')[0] == 0
+    # after "build", -C is pboproject's own (do not clean) and goes through untouched
+    assert calls == [['-P', str(addon)], ['-P', '-C', str(addon)]]
+    monkeypatch.chdir(tmp_path)
+    code, text = run_cli('-C', str(addon), 'config', 'show')
+    assert code == 0 and 'engine = "dayz"' in text
+    monkeypatch.chdir(tmp_path)
+    assert run_cli('-C')[0] == 1 and '-C needs a folder' in run_cli('-C')[1]
+    code, text = run_cli('-C', str(tmp_path / 'nope'), 'build')
+    assert code == 1 and 'nope' in text

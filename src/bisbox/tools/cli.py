@@ -1,8 +1,11 @@
 """The ``bisbox`` command: build shortcuts and configuration.
 
-    bisbox build [pboproject options] [FOLDER]
-    bisbox config path [FOLDER]
-    bisbox config show [--config=FILE] [--no-config] [FOLDER]
+    bisbox [-C PATH] build [pboproject options] [FOLDER]
+    bisbox [-C PATH] config path [FOLDER]
+    bisbox [-C PATH] config show [--config=FILE] [--no-config] [FOLDER]
+
+``-C PATH`` runs the command as if bisbox was started in ``PATH``, as git's ``-C`` does.
+(It goes before the command: after ``build``, ``-C`` is pboproject's own option.)
 
 ``FOLDER`` is the addon folder, where the search for ``bisbox.toml`` starts (default: the
 current folder).
@@ -17,6 +20,9 @@ from typing import IO, Optional, Sequence
 from .. import config as bbconfig
 
 USAGE = (
+    'bisbox [-C PATH] COMMAND ...\n'
+    '    -C PATH: run as if started in PATH (may be given more than once, each relative\n'
+    '    to the one before)\n'
     'bisbox build [pboproject options] [FOLDER]\n'
     '    build the addon in FOLDER (default: the current folder) with pboproject, never\n'
     '    pausing.  A folder that is not on the project drive is found there through its\n'
@@ -161,6 +167,14 @@ def main(argv: Optional[Sequence[str]] = None, out: Optional[IO[str]] = None) ->
     args = list(sys.argv[1:] if argv is None else argv)
     out = out or sys.stdout
     try:
+        while args[:1] == ['-C']:
+            if len(args) < 2:
+                raise _Usage('-C needs a folder')
+            try:
+                os.chdir(args[1])
+            except OSError as error:
+                raise _Usage('-C %s: %s' % (args[1], error.strerror or error)) from None
+            args = args[2:]
         if args[:1] == ['build']:
             return _build(args[1:], out)
         if len(args) < 2 or args[0] != 'config' or args[1] not in _CONFIG_COMMANDS:
