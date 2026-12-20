@@ -20,14 +20,14 @@ folder all the way to a checked, binarised, packed and signed PBO.
 
 ## Install
 
-Python 3.10 or newer.
+Python 3.11 or newer.
 
 ```
 pip install bisbox
 ```
 
-This puts five commands on your path: `makepbo`, `extractpbo`, `rapify`,
-`derap` and `pboproject`.
+This puts six commands on your path: `makepbo`, `extractpbo`, `rapify`,
+`derap`, `pboproject` and `bisbox`.
 
 To work on bisbox itself, clone the repo and run `pip install -e .` in it.
 
@@ -40,6 +40,7 @@ To work on bisbox itself, clone the repo and run `pip install -e .` in it.
 | `rapify [options] file [output]` | Text config (`config.cpp`, `.rvmat`, `mission.sqm`) to binarised |
 | `derap [options] file [output]` | Binarised config back to text |
 | `pboproject [options] folder` | Full build: check, binarise, pack, sign |
+| `bisbox config show\|path [folder]` | Show the settings a build starts from, and the config files read |
 
 Run any of them without arguments for its option list. Options use a
 `+X` / `-X` letter style; the newer switches are spelled `--long`.
@@ -78,6 +79,69 @@ Extra switches:
 | `--property=NAME=VALUE` | Add a PBO header property |
 | `--no-required-addons` | Let binarize read other addons' unbinarised models from the project drive |
 | `--strict` / `--tolerant` | Stop, or carry on, when an already-binarised model cannot be read (default: tolerant) |
+| `--config=FILE` | Read this config file in place of the user file and `bisbox.toml` |
+| `--no-config` | Read no config file |
+
+## Configuration
+
+Build settings can live in TOML files, so a build does not need a long command
+line. Sources, each overriding the one before:
+
+1. built-in defaults
+2. the user file, `$XDG_CONFIG_HOME/bisbox/config.toml`, or
+   `~/.config/bisbox/config.toml` when that variable is not set
+3. the project file, `bisbox.toml`, in the addon folder or the nearest folder
+   above it
+4. the command line
+
+A `bisbox.toml` kept with the addon makes the build the same on every machine:
+
+```toml
+[build]
+engine = "dayz"
+mod = "P:/@MyMod"
+key = "P:/mykey.biprivatekey"
+sign = true
+clean = true
+stage = true
+required_addons = false
+exclude_file = "tools/build_exclude.lst"
+properties = { product = "dayz ugc" }
+```
+
+With that file in `P:\my\terrain`, the build above is `pboproject -P P:\my\terrain`.
+A relative path is taken from the folder the config file is in. An unknown key
+or a value of the wrong type stops the build with the file name.
+
+`bisbox config show [folder]` prints every `[build]` key with its value and the
+file it came from; `bisbox config path [folder]` prints which files are read.
+
+| Key | Same as | |
+|---|---|---|
+| `engine` | `+E=` | `"arrowhead"`, `"arma3"` or `"dayz"` |
+| `mod` | `+M=` | mod folder the PBO goes to |
+| `key`, `sign` | `+K=`, `+K` / `-K` | private key, and whether to sign |
+| `clean` | `+C` | clear the temp copy first |
+| `pbo_name` | `+L=` | name of the PBO (default: the folder name) |
+| `exclude` | `+X=` | list of names never packed |
+| `compress`, `exclude_from_compression` | `+Z`, `+Z=` | compression |
+| `binarize_configs` | `+B` | rapify `config.cpp` and `mission.sqm` |
+| `convert_to_ogg` | `+G` | |
+| `png_conversion` | `-H` | DayZ only |
+| `island_config` | `+I=` | |
+| `automake_pbos` | `+J` | |
+| `noisy` | `+N` | |
+| `obfuscate` | `+O` | |
+| `no_prefix`, `rename_cfgpatches` | `+$`, `+@` | |
+| `warnings_are_errors` | `+W` | |
+| `exclude_file` | `--exclude-file=` | |
+| `stage` | `--stage` | |
+| `strict` | `--strict` | |
+| `required_addons` | `--required-addons` | `false` is `--no-required-addons` |
+| `properties` | `--property=` | table of `name = "value"` |
+
+Also: `temp`, `project_drive`, `shrink_p3d`, `ignore_bis_p3ds`, `strip_binlog`,
+`source_folder_is_error`, `skeleton`, `app_id`.
 
 ## Formats
 

@@ -64,10 +64,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, IO, Iterable, List, Optional, Sequence, Tuple
 
+from .. import config as bbconfig
+
 __all__ = [
-    'ENGINE_ARROWHEAD', 'ENGINE_ARMA3', 'ENGINE_DAYZ', 'REGISTRY_KEY',
-    'SETTINGS_SPEC', 'Settings', 'Extras', 'PathExcludes', 'Job', 'BuildResult', 'JobPlan',
-    'BuildPlan', 'PboProject', 'run_command', 'parse_command_line', 'CommandLine', 'USAGE',
+    'ENGINE_ARROWHEAD', 'ENGINE_ARMA3', 'ENGINE_DAYZ',
+    'SETTINGS_SPEC', 'Settings', 'Extras', 'apply_config', 'build_values', 'PathExcludes', 'Job', 'BuildResult', 'JobPlan',
+    'BuildPlan', 'PboProject', 'run_command', 'parse_command_line', 'read_command_line',
+    'CommandLine', 'USAGE',
     'EXTRA_USAGE', 'format_plan', 'main',
 ]
 
@@ -84,10 +87,7 @@ ENGINE_NAMES = {ENGINE_ARROWHEAD: 'arrowhead', ENGINE_ARMA3: 'Arma3', ENGINE_DAY
 TOOL_GAME_FLAG = {ENGINE_ARROWHEAD: 0, ENGINE_ARMA3: 0x4000, ENGINE_DAYZ: 0x8000}
 TOOL_BINARIZE, TOOL_DSSIGNFILE, TOOL_PAL2PACE, TOOL_DSCREATEKEY, TOOL_BINARIZE_X64 = range(5)
 
-#: MFC profile: HKCU\Software\<company "BisBox">\<app "pboProject">\<section "Settings">
-REGISTRY_KEY = r'Software\BisBox\pboProject\Settings'
-
-# job types (JobList node +40)
+# job types
 JOB_ADDON, JOB_MISSION, JOB_CAMPAIGN, JOB_WRP = 1, 2, 3, 4
 _OUTPUT_SUBFOLDER = {JOB_MISSION: 'missions', JOB_CAMPAIGN: 'campaigns'}
 
@@ -156,7 +156,8 @@ def file_is(path: str) -> int:
 # settings
 # ---------------------------------------------------------------------------
 
-#: (registry value name, type, default) -- every value pboProject keeps under REGISTRY_KEY.
+#: (name, type, default) -- every build setting.  The ``[build]`` table of the config
+#: files sets these (see :mod:`bisbox.config`).
 SETTINGS_SPEC: Tuple[Tuple[str, type, Any], ...] = (
     ('drive_temp_folder', str, 'temp'),
     ('snd_file_win', str, ''),
@@ -198,7 +199,7 @@ SETTINGS_SPEC: Tuple[Tuple[str, type, Any], ...] = (
 
 @dataclass
 class Settings:
-    """pboProject's persistent settings; field names are the registry value names."""
+    """The build settings; the field names are the keys of the ``[build]`` table."""
 
     drive_temp_folder: str = 'temp'
     snd_file_win: str = ''
@@ -248,31 +249,6 @@ class Settings:
     def copy(self) -> 'Settings':
         return dataclasses.replace(self)
 
-    @classmethod
-    def from_registry(cls) -> 'Settings':
-        """Defaults overlaid with whatever ``HKCU\\Software\\BisBox\\pboProject\\Settings``
-        holds.  Read-only; off Windows or without the key this is just the defaults."""
-        settings = cls()
-        try:
-            import winreg
-        except ImportError:
-            return settings
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY)
-        except OSError:
-            return settings
-        with key:
-            for name, kind, _default in SETTINGS_SPEC:
-                try:
-                    value, _regtype = winreg.QueryValueEx(key, name)
-                except OSError:
-                    continue
-                try:
-                    setattr(settings, name, kind(value))
-                except (TypeError, ValueError):
-                    pass
-        return settings
-
 
 @dataclass
 class Extras:
@@ -319,6 +295,44 @@ class Extras:
     @property
     def pack_from_temp(self) -> bool:
         return bool(self.exclude_file or self.stage_binarize or self.pbo_properties)
+
+
+_ENGINE_OF_CONFIG = {'arrowhead': ENGINE_ARROWHEAD, 'arma3': ENGINE_ARMA3, 'dayz': ENGINE_DAYZ}
+_CONFIG_OF_ENGINE = {number: name for name, number in _ENGINE_OF_CONFIG.items()}
+
+
+def apply_config(config: 'bbconfig.Config', settings: Settings, extras: Extras) -> None:
+    """Set ``settings`` and ``extras`` from the ``[build]`` table of the merged config files."""
+    for key in bbconfig.BUILD_KEYS:
+        if key.name not in config.build:
+            continue
+        value = config.build[key.name]
+        if key.kind == 'bool':
+            value = int(bool(value) != key.invert)
+        elif key.kind == 'engine':
+            value = _ENGINE_OF_CONFIG[value]
+        elif key.kind == 'list':
+            value = ','.join(value)
+        elif key.kind == 'table':
+            value = ['%s=%s' % pair for pair in value.items()]
+        setattr(settings if key.target == 'settings' else extras, key.attr, value)
+
+
+def build_values(settings: Settings, extras: Extras) -> Dict[str, Any]:
+    """The other way round: ``settings`` and ``extras`` as the values of a ``[build]`` table."""
+    values: Dict[str, Any] = {}
+    for key in bbconfig.BUILD_KEYS:
+        value = getattr(settings if key.target == 'settings' else extras, key.attr)
+        if key.kind == 'bool':
+            value = bool(value) != key.invert
+        elif key.kind == 'engine':
+            value = _CONFIG_OF_ENGINE.get(value, 'arma3')
+        elif key.kind == 'list':
+            value = [item.strip() for item in value.split(',') if item.strip()]
+        elif key.kind == 'table':
+            value = dict(item.split('=', 1) for item in value)
+        values[key.name] = value
+    return values
 
 
 class PathExcludes:
@@ -486,7 +500,7 @@ class PboProject:
                  dll: Any = None, runner: Callable[..., int] = run_command,
                  project_root: Optional[str] = None, tool_paths: Optional[Dict[str, str]] = None,
                  out: Optional[IO[str]] = None, extras: Optional[Extras] = None) -> None:
-        self.settings = (settings.copy() if settings is not None else Settings.from_registry())
+        self.settings = settings.copy() if settings is not None else Settings()
         self.settings.update(overrides)
         self.extras = extras.copy() if extras is not None else Extras()
         self.dry_run = False                         # True inside plan(): touch nothing
@@ -2944,8 +2958,8 @@ USAGE = (
     '+/-S deprecated\n'
     "+/-T do/don't truncate (shrink) p3d. Dayz only\n"
     '+/-W=warnings are errors on/off\n'
-    '+|-X=exclude from pbo:comma,separated,list (else use gui settings)\n'
-    "+/-Z do/don't compress (use gui settings\n"
+    '+|-X=exclude from pbo:comma,separated,list (else use the config files)\n'
+    "+/-Z do/don't compress (else use the config files)\n"
     '+|-Z= exclude from compression:comma,separated,list \n'
 )
 
@@ -2963,6 +2977,8 @@ EXTRA_USAGE = (
     '                    them from the project drive, their addon is not built first\n'
     '--plan              dry run: say what would be done, change nothing (--plan=full lists\n'
     '                    every file)\n'
+    '--config=FILE       read this config file in place of the user file and bisbox.toml\n'
+    '--no-config         read no config file: built-in defaults and this command line only\n'
 )
 
 # the rest of an option's long name, skipped when present ("-Noisy", "+Clean", ...)
@@ -2991,6 +3007,8 @@ class CommandLine:
     messages: List[str] = field(default_factory=list)
     extras: Extras = field(default_factory=Extras)
     plan: str = ''            # '' build, 'summary' or 'full': dry run
+    config_file: str = ''     # --config=FILE
+    no_config: bool = False   # --no-config
 
 
 def _parse_extra_option(arg: str, cmd: CommandLine, check_paths: bool) -> None:
@@ -3023,6 +3041,15 @@ def _parse_extra_option(arg: str, cmd: CommandLine, check_paths: bool) -> None:
         if not sep or not prop_name.strip() or '=' in prop_value:
             raise CommandLineError('--property=NAME=VALUE is wanted\n')
         extras.pbo_properties.append('%s=%s' % (prop_name.strip(), prop_value.strip()))
+    elif name == 'config':
+        if not value:
+            raise CommandLineError('--config=FILE needs a file name\n')
+        if check_paths and not os.path.isfile(value):
+            raise CommandLineError("config file '%s' does not exist\n" % value)
+        cmd.config_file, cmd.no_config = value, False
+    elif name == 'no-config':
+        flag()
+        cmd.config_file, cmd.no_config = '', True
     elif name == 'plan':
         if value.lower() not in ('', 'full', 'summary'):
             raise CommandLineError('--plan or --plan=full is wanted\n')
@@ -3032,8 +3059,8 @@ def _parse_extra_option(arg: str, cmd: CommandLine, check_paths: bool) -> None:
 
 
 def parse_command_line(argv: Sequence[str], settings: Optional[Settings] = None,
-                       check_paths: bool = True) -> CommandLine:
-    """apply ``[+-]options`` to a copy of ``settings`` and pick up the source
+                       check_paths: bool = True, extras: Optional[Extras] = None) -> CommandLine:
+    """Apply ``[+-]options`` to a copy of ``settings`` and pick up the source
     folder.  Several option letters may share one argument; an option taking ``=value``
     swallows the rest of its argument (E and M stop at a comma).
 
@@ -3041,6 +3068,8 @@ def parse_command_line(argv: Sequence[str], settings: Optional[Settings] = None,
     option letter ``-``, so they cannot be mistaken for one of the letter options."""
     s = settings.copy() if settings is not None else Settings()
     cmd = CommandLine(settings=s)
+    if extras is not None:
+        cmd.extras = extras.copy()
     for arg in argv:
         if not arg:
             continue
@@ -3158,6 +3187,35 @@ def parse_command_line(argv: Sequence[str], settings: Optional[Settings] = None,
     return cmd
 
 
+def _config_arguments(argv: Sequence[str]) -> Tuple[str, str, bool]:
+    """(source folder, --config file, --no-config) of a command line, read ahead of the real
+    parse: they decide which config files give that parse its starting values."""
+    source, config_file, no_config = '', '', False
+    for arg in argv:
+        if arg.startswith('--'):
+            name, _, value = arg[2:].partition('=')
+            if name.lower() == 'config' and value:
+                config_file, no_config = value, False
+            elif name.lower() == 'no-config':
+                config_file, no_config = '', True
+        elif arg and arg[0] not in '+-' and not source:
+            source = arg
+    return source, config_file, no_config
+
+
+def read_command_line(argv: Sequence[str], check_paths: bool = True,
+                      extras: Optional[Extras] = None) -> CommandLine:
+    """The command line on top of the config files: built-in defaults, then the user file,
+    then the ``bisbox.toml`` of the source folder, then ``argv``.  Raises
+    :class:`bisbox.config.ConfigError` for a bad config file."""
+    settings, extras = Settings(), extras.copy() if extras is not None else Extras()
+    source, config_file, no_config = _config_arguments(argv)
+    config = bbconfig.load(start=source or None, explicit=config_file or None,
+                           use_files=not no_config)
+    apply_config(config, settings, extras)
+    return parse_command_line(argv, settings, check_paths=check_paths, extras=extras)
+
+
 def format_plan(plan: BuildPlan, full: bool = False, sample: int = 8) -> str:
     """The text of a :class:`BuildPlan`: per job the paths, the counts, the exclusions by
     pattern, the command lines and what would stop the build.  ``full`` lists every file;
@@ -3215,9 +3273,17 @@ def main(argv: Optional[Sequence[str]] = None, **project_args: Any) -> int:
     missing tools or a failed build.  Keyword arguments go to :class:`PboProject`."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = project_args.get('out') or sys.stdout
-    settings = project_args.pop('settings', None) or Settings.from_registry()
+    settings = project_args.pop('settings', None)
+    extras = project_args.pop('extras', None)
+    check_paths = project_args.pop('check_paths', True)
     try:
-        cmd = parse_command_line(args, settings, check_paths=project_args.pop('check_paths', True))
+        if settings is None:
+            cmd = read_command_line(args, check_paths=check_paths, extras=extras)
+        else:
+            cmd = parse_command_line(args, settings, check_paths=check_paths, extras=extras)
+    except bbconfig.ConfigError as error:
+        out.write('%s\n' % error)
+        return 1
     except CommandLineError as error:
         if str(error):
             out.write(str(error).rstrip('\n') + '\n')
@@ -3228,8 +3294,7 @@ def main(argv: Optional[Sequence[str]] = None, **project_args: Any) -> int:
         return 1
     for message in cmd.messages:
         out.write(message + '\n')
-    project_args.setdefault('extras', cmd.extras)
-    project = PboProject(settings=cmd.settings, **project_args)
+    project = PboProject(settings=cmd.settings, extras=cmd.extras, **project_args)
     project.set_source(cmd.source, use_folder_name_as_label=not cmd.label_given)
     if cmd.plan:
         plan = project.plan()

@@ -229,7 +229,7 @@ def test_settings_defaults_match_the_registry_table():
     assert settings.drive_temp_folder == 'temp' and settings.prj_Pdrive == 'P:\\'
     assert settings.m_warnings == 1 and settings.m_sign == 0 and settings.m_clean == 0
     assert settings.m_strip_binlog == 1 and settings.flg_ignore_bis_p3ds == 1
-    assert pp.REGISTRY_KEY == r'Software\BisBox\pboProject\Settings'
+    assert not hasattr(pp, 'REGISTRY_KEY') and not hasattr(Settings, 'from_registry')
 
 
 def test_settings_dict_override():

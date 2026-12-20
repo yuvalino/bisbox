@@ -7,7 +7,7 @@ name = "bisbox"
 version = "0.0.1"
 description = "Python tools for Bohemia Interactive file formats: PBO, rapified configs, p3d, wrp and the addon build pipeline"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "yuvalino" }]
@@ -35,6 +35,7 @@ extractpbo = "bisbox.tools.extractpbo:main"
 rapify = "bisbox.tools.rapify:main"
 derap = "bisbox.tools.derap:main"
 pboproject = "bisbox.tools.pboproject:main"
+bisbox = "bisbox.tools.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
