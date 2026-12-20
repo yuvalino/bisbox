@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="rsc/logo.png" />
-  <img alt="bisbox" src="rsc/logo.png" width="96" height="96" />
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/yuvalino/bisbox/main/rsc/logo.png" />
+  <img alt="bisbox" src="https://raw.githubusercontent.com/yuvalino/bisbox/main/rsc/logo.png" width="96" height="96" />
 </picture>
 
 # bisbox
@@ -11,7 +11,7 @@
 
 Arma and DayZ. Pure Python, standard library only.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/yuvalino/bisbox/blob/main/LICENSE)
 
 </div>
 
@@ -23,14 +23,13 @@ folder all the way to a checked, binarised, packed and signed PBO.
 Python 3.10 or newer.
 
 ```
-git clone git@github.com:yuvalino/bisbox.git
-cd bisbox
-pip install -e .
+pip install bisbox
 ```
 
 This puts five commands on your path: `makepbo`, `extractpbo`, `rapify`,
-`derap` and `pboproject`. Without installing, run them as modules from the
-repo with `PYTHONPATH=src`, for example `python -m bisbox.tools.makepbo`.
+`derap` and `pboproject`.
+
+To work on bisbox itself, clone the repo and run `pip install -e .` in it.
 
 ## Command-line tools
 
