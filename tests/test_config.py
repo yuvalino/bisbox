@@ -437,3 +437,71 @@ def test_config_show_lists_every_warning(home, tmp_path):
     assert all(name in lines for name, _bit, _help in bbconfig.WARNINGS)
     shown = write(str(tmp_path / 'shown' / 'bisbox.toml'), text)
     assert bbconfig.load(start=os.path.dirname(shown)).warnings['cutscenes'] == 'off'
+
+
+# --------------------------------------------------------------------------- bisbox build
+
+def junction(link, target):
+    """A folder reached by a second path, as a subst project drive gives; skip where the
+    system cannot make one."""
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    except (ImportError, AttributeError, OSError):
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('cannot link folders here')
+
+
+def test_build_source_is_the_folder_itself_on_the_project_drive(tmp_path):
+    drive = tmp_path / 'P'
+    addon = drive / 'my' / 'addon'
+    addon.mkdir(parents=True)
+    assert cli.source_on_project_drive(str(addon), str(drive)) == str(addon)
+    assert cli.source_on_project_drive(str(drive), str(drive)) == str(drive)
+
+
+def test_build_source_is_found_through_the_prefix(tmp_path):
+    drive = tmp_path / 'P'
+    real = tmp_path / 'work' / 'addon'
+    real.mkdir(parents=True)
+    (drive / 'my').mkdir(parents=True)
+    write(str(real / '$PBOPREFIX$.txt'), 'my\\addon\n')
+    junction(drive / 'my' / 'addon', real)
+    assert cli.source_on_project_drive(str(real), str(drive)) == str(drive / 'my' / 'addon')
+    write(str(real / '$PBOPREFIX$.txt'), 'product=x\nprefix=\\my\\addon\\\n')
+    assert cli.source_on_project_drive(str(real), str(drive)) == str(drive / 'my' / 'addon')
+
+
+def test_build_source_refuses_a_folder_it_cannot_place(tmp_path):
+    drive = tmp_path / 'P'
+    (drive / 'my' / 'addon').mkdir(parents=True)
+    real = tmp_path / 'work' / 'addon'
+    real.mkdir(parents=True)
+    with pytest.raises(cli._Usage) as error:
+        cli.source_on_project_drive(str(real), str(drive))
+    assert 'no prefix file' in str(error.value)
+    write(str(real / '$PBOPREFIX$.txt'), 'my\\addon\n')           # names another folder
+    with pytest.raises(cli._Usage) as error:
+        cli.source_on_project_drive(str(real), str(drive))
+    assert 'is not this folder' in str(error.value)
+
+
+def test_build_runs_pboproject_on_the_current_folder(home, tmp_path, monkeypatch):
+    drive = tmp_path / 'P'
+    addon = drive / 'my' / 'addon'
+    addon.mkdir(parents=True)
+    write(str(addon / 'bisbox.toml'), '[build]\nproject_drive = %s\n'
+          % bbconfig.format_toml({'x': {'v': str(drive)}}).split(' = ')[1].strip())
+    calls = []
+    monkeypatch.setattr(pp, 'main', lambda argv, **kwargs: calls.append(list(argv)) or 0)
+    monkeypatch.chdir(addon)
+    assert run_cli('build')[0] == 0
+    assert run_cli('build', '+N', '--plan')[0] == 0
+    assert run_cli('build', '--plan', str(addon))[0] == 0
+    assert calls == [['-P', str(addon)], ['-P', '+N', '--plan', str(addon)], ['-P', '--plan', str(addon)]]
+    code, text = run_cli('build', str(addon), str(drive))
+    assert code == 1 and 'one folder at most' in text
+    code, text = run_cli('build', str(tmp_path / 'nope'))
+    assert code == 1 and 'no such folder' in text
