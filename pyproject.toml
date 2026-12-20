@@ -7,6 +7,7 @@ name = "bisbox"
 version = "0.0.1"
 description = "Python tools for Bohemia Interactive file formats: PBO, rapified configs, p3d, wrp and the addon build pipeline"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]

@@ -11,6 +11,8 @@
 
 Arma and DayZ. Pure Python, standard library only.
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 </div>
 
 bisbox reads and writes the files an addon is made of, and can take a source
