@@ -5,8 +5,8 @@ Formats understood, by "version" number:
 ====== ======== ==========================================================
 number magic    meaning
 ====== ======== ==========================================================
-1      1WVR     unbinarised OFP demo (header, elevations, textures and
-                plain objects only; the demo road nets are kept raw)
+1      1WVR     unbinarised OFP demo (header, elevations, textures, plain
+                objects, and road nets whose points become objects too)
 2, 3   OPRW     binarised OFP CWC / Resistance (LZSS)
 4      4WVR     unbinarised OFP
 8      8WVR     unbinarised Arma
@@ -17,9 +17,11 @@ number magic    meaning
                 files Terrain Builder 0.x wrote are 8WVR under another name
                 and are read as such (version 8 once open)
 28, 29 OPRW     DayZ standalone (LZO, 64 bit object ids)
-32     OPRW     DayZ 1.x (LZO, ``ENFI`` cell image, 64 byte objects) - not
-32, 33 OPRW     VBS 2 - recognised by the header only
-                8WVR with one more dword per object
+32     OPRW     DayZ 1.x (LZO, ``ENFI`` cell image, 64 byte objects)
+32, 33 OPRW     VBS 2 (LZO; a 273 byte table after the header and a raw
+                block where the persistence and subdivision bytes are)
+101    1WZD     unbinarised DayZ (Terrain Builder 1.x): 8WVR with one more
+                dword per object
 ====== ======== ==========================================================
 
 The number 101 is this module's own choice for ``1WZD``.
@@ -31,6 +33,7 @@ as lists or lazily decoded sequences, strings as ``str``.
 from __future__ import annotations
 
 import enum
+import itertools
 import math
 import os
 import re
@@ -40,11 +43,13 @@ from array import array
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional, Sequence, Union
 
-from ._lz import LzError, lzo1x_decompress, lzss_decompress
+from ._lz import (LzError, lzo1x_compress_stored, lzo1x_decompress, lzss_compress,
+                  lzss_decompress)
 
 __all__ = ['DeWrp', 'WrpError', 'WrpFilenames', 'WrpVersion', 'WRP_Object', 'WRP_LayerFile',
            'WRP_ObjectFilename', 'WrpLandClass', 'RoadCell', 'RoadPart', 'MapInfo',
-           'WrpCellImage', 'MAPINFO_TYPES', 'dayz_object_id', 'dayz_object_id_parts']
+           'WrpCellImage', 'WVR1_RoadNet', 'WVR1_RoadSubnet', 'MAPINFO_TYPES', 'dayz_object_id',
+           'dayz_object_id_parts']
 
 PathOrBytes = Union[str, os.PathLike, bytes, bytearray, memoryview]
 PrintCallback = Optional[Callable[[str], bool]]
@@ -287,6 +292,23 @@ class MapInfo:
 
 
 @dataclass
+class WVR1_RoadSubnet:
+    """A point of a 1WVR road net; ``data`` is its 32 byte record."""
+    x: float = 0.0          # in 50 m units, like the demo's objects
+    z: float = 0.0
+    data: bytes = b''
+
+
+@dataclass
+class WVR1_RoadNet:
+    """A road net of a 1WVR; ``data`` is its 64 byte header (the name comes first)."""
+    name: str = ''
+    type: int = 0
+    data: bytes = b''
+    subnets: list = field(default_factory=list)
+
+
+@dataclass
 class WrpCellImage:
     """The ``ENFI`` block of a DayZ OPRW 32: a 4 bit number per map cell.
 
@@ -410,9 +432,30 @@ def _text(raw: bytes) -> str:
         return raw.decode('latin-1')
 
 
+def _ascii_lower(text: str) -> str:
+    return ''.join(c.lower() if c.isascii() else c for c in text)
+
+
+def _single(value: float) -> float:
+    return struct.unpack('<f', struct.pack('<f', value))[0]
+
+
 def _fixed(raw: bytes) -> str:
     end = raw.find(b'\0')
     return _text(raw if end < 0 else raw[:end])
+
+
+_HIGH_BYTES = bytes(range(128, 256))
+
+
+def _endless(count: int):
+    """Such loops count down to zero: a negative count never gets there."""
+    return range(count) if count >= 0 else itertools.count()
+
+
+def _faulty(bits: int) -> bool:
+    """Whether a float with these bits is rejected: denormal, infinite or NaN."""
+    return bool(bits & 0x7FFFFFFF and not bits & 0x7F000000) or bits & 0x7F800000 == 0x7F800000
 
 
 def _as_array(typecode: str, raw: bytes) -> array:
@@ -432,11 +475,15 @@ def _compressed_array(r: _Reader, typecode: str, count: int, lzo: Optional[bool]
         if lzo:
             raw, used = lzo1x_decompress(r.data, r.pos, size)
         else:
-            raw, used = lzss_decompress(r.data, r.pos, size)
-    except LzError as exc:
-        if 'premature' in str(exc):
-            raise _Eof() from None
-        raise _Code(WrpError.COMPRESSION) from None
+            raw, used = lzss_decompress(r.data, r.pos, size, verify=False)
+            # the sum of the bytes, taken as unsigned or as signed: either will do
+            stored = struct.unpack_from('<I', r.data, r.pos + used - 4)[0]
+            total = sum(raw)
+            high = len(raw) - len(raw.translate(None, _HIGH_BYTES))
+            if stored not in (total & 0xFFFFFFFF, (total - 256 * high) & 0xFFFFFFFF):
+                raise LzError('lzss: checksum mismatch')
+    except LzError:
+        raise _Thrown('lzo compression error' if lzo else 'lzss compression error') from None
     r.pos += used
     return _as_array(typecode, raw)
 
@@ -648,9 +695,14 @@ class _Terrain:
         self.objects: Sequence = []
         self.mapinfo: Sequence = []
         self.demo_roads_raw = b''
+        self.demo_road_nets: list = []
+        self.layers_flat = False                    # the layer indices are one repeated leaf
+        self.vbs_block = b''                        # VBS 2: what stands for two of the tables
         self.cell_image: Optional[WrpCellImage] = None
         self.magic = b''
         self.object_tail: Optional[bytes] = None    # the closing record of an 8WVR body
+        self.header_raw = b''                       # signature up to the first grid
+        self.packed: dict = {}                      # packed grids as stored, by label
 
 
 def _read_header(r: _Reader, t: _Terrain) -> bool:
@@ -711,6 +763,7 @@ def _read_header(r: _Reader, t: _Terrain) -> bool:
     t.layer_res = cell
     ratio = dims[2] // dims[0]
     t.map_res = cell / ratio if ratio else 0.0
+    t.header_raw = bytes(r.data[:r.pos])
     if version == 27:
         # Read on as an Arma 3 OPRW, unless the body is an 8WVR: the 0WZD files that
         # exist (Terrain Builder exports) are 8WVR in all but the signature.
@@ -788,13 +841,21 @@ class DeWrp:
         self._fn_iter: Optional[Iterator[str]] = None
         self._fn_no_land = False
         self._fn_layers_only = False
+        self._fn_last = None
+        self._io = None
+        self._options = 0
 
     # -- plumbing ----------------------------------------------------------------------
 
     def GetIO(self):
         """The file IO object (the owning ``BisDLL``'s when there is one)."""
         getter = getattr(self._dll, 'GetIO', None)
-        return getter() if callable(getter) else None
+        if callable(getter):
+            return getter()
+        if self._io is None:
+            from .fileio import BisFileIO
+            self._io = BisFileIO(self._dll)
+        return self._io
 
     def _print(self, text: str) -> None:
         if self._callback is not None:
@@ -805,7 +866,8 @@ class DeWrp:
         if sink is not None:
             sink(text)
             return
-        fn = getattr(self.GetIO(), 'io_callbackerr', None)
+        getter = getattr(self._dll, 'GetIO', None)
+        fn = getattr(getter(), 'io_callbackerr', None) if callable(getter) else None
         if callable(fn):
             fn(text)
         else:
@@ -813,6 +875,9 @@ class DeWrp:
 
     def _warn(self, text: str) -> None:
         self._printerr('\n***warning***%s:%s\n' % (self._name, text))
+        if self._options & 1:       # warnings are errors
+            self._printerr('this warning is set as an error\n')
+            raise _Code(WrpError.ERRORS_DETECTED)
 
     def ErrorString(self, code: int) -> str:
         """The message for an error code."""
@@ -832,6 +897,7 @@ class DeWrp:
         """Forget the open terrain."""
         self._t = None
         self._fn_iter = None
+        self._fn_last = None
         self._fn_stage = 4
 
     def _guard(self, name: str, body: Callable[[], int]) -> int:
@@ -854,6 +920,15 @@ class DeWrp:
         """Returns ``(data or None, display name)``; a name without extension gets .wrp."""
         if isinstance(source, (bytes, bytearray, memoryview)):
             return bytes(source), name or '<memory>'
+        if callable(getattr(source, 'pbe_GetData', None)):      # a pbo_entry
+            shown = name or source.pbe_GetFilename()
+            unpack = getattr(getattr(source, '_parent', None), '_unpack', None)
+            try:
+                if source.pbe_mime_type() and (unpack is None or unpack(source, 0)):
+                    return None, shown
+            except Exception:
+                return None, shown
+            return bytes(source.pbe_GetData()), shown
         path = os.fspath(source)
         if not os.path.splitext(path)[1]:
             path += '.wrp'
@@ -871,15 +946,14 @@ class DeWrp:
 
     def wrp_Open(self, source: PathOrBytes, options: int = 0, callback: PrintCallback = None,
                  *, name: Optional[str] = None) -> int:
-        """
-
-        ``source`` is a path or the file's bytes (the ``pbo_entry`` overload).
-        ``options`` is accepted for compatibility; the engine has no bits of its own.
+        """``source`` is a path, the file's bytes or a ``pbo_entry``.  Bit 1 of
+        ``options`` makes warnings errors: the open stops with 11 at the first one.
         Returns 0, or an error code (see :class:`WrpError`): 3 unreadable, 14 not a
         wrp, 7 bytes left over, 12 truncated, 11 a message was printed, ...
         """
         self.Close()
         self._callback = callback
+        self._options = int(options or 0)
         data, shown = self._load(source, name)
         self._name = shown
         if data is None:
@@ -952,22 +1026,32 @@ class DeWrp:
         self._print('Objects...\n')
         models: list = []
         lookup: dict = {}
+        spelled: dict = {}
         objects: list = []
 
         def model_index(name: str) -> int:
-            key = name.lower()
-            idx = lookup.get(key)
+            # Templates are told apart by the sum of the name's characters first and
+            # only then without regard to case: "A.p3d" and "a.p3d" are two templates.
+            idx = spelled.get(name)
             if idx is None:
-                idx = lookup[key] = len(models)
-                models.append(WRP_ObjectFilename(name))
+                key = (sum(map(ord, name)), _ascii_lower(name))
+                idx = lookup.get(key)
+                if idx is None:
+                    idx = lookup[key] = len(models)
+                    models.append(WRP_ObjectFilename(name))
+                spelled[name] = idx
             return idx
+
+        def add(number: int, name: str, matrix: tuple, extra: int = 0) -> None:
+            # an object is named by its template: the first spelling seen
+            idx = model_index(name)
+            objects.append(WRP_Object(number, idx, models[idx].name, matrix, 0, extra))
 
         if v == 4:
             while r.remaining():
                 rec = r.take(128)
-                name = _fixed(rec[52:128])
-                objects.append(WRP_Object(struct.unpack_from('<I', rec, 48)[0], model_index(name),
-                                          name, struct.unpack_from('<12f', rec, 0)))
+                add(struct.unpack_from('<I', rec, 48)[0], _fixed(rec[52:128]),
+                    struct.unpack_from('<12f', rec, 0))
         elif v in _WVR8_BODY:
             # matrix, id, length of the name, (1WZD: a dword,) the name; a record
             # with no name closes the list.  Terrain Builder leaves that record's
@@ -983,21 +1067,30 @@ class DeWrp:
                         t.object_tail = data[r.pos - 56:r.pos]
                         break
                     extra = r.u32() if wide else 0
-                    name = _fixed(r.take(length))
-                    objects.append(WRP_Object(fields[12], model_index(name), name, fields[:12],
-                                              0, extra))
-        else:   # 1WVR: x, y, z (in 50 m units), heading, name[48]
+                    add(fields[12], _fixed(r.take(length)), fields[:12], extra)
+        elif r.remaining():   # 1WVR: x, y, z (in 50 m units), heading, name[48]
             number = 0
             while True:
                 rec = r.take(64)
                 if rec[16] == 0:
                     break
                 x, y, z, heading = struct.unpack_from('<4f', rec, 0)
-                name = _fixed(rec[16:64])
-                matrix = _heading_matrix(-heading) + (x * 50.0, y * 50.0, z * 50.0)
-                objects.append(WRP_Object(number, model_index(name), name, matrix))
+                add(number, _fixed(rec[16:64]), _heading_matrix(math.radians(-heading))
+                    + (_single(x * 50.0), _single(y * 50.0), _single(z * 50.0)))
                 number += 1
-            t.demo_roads_raw = r.take(r.remaining())
+            start = r.pos
+            t.demo_road_nets = _read_demo_road_nets(r)
+            t.demo_roads_raw = bytes(r.data[start:r.pos])
+            # every point of a road net becomes an object too, turned the way the
+            # net runs from the point before it (from 0,0 for the first)
+            for net in t.demo_road_nets:
+                name = _replace_ext(net.name, 'p3d')[:24]
+                before_x = before_z = 0.0
+                for point in net.subnets:
+                    turn = _heading_matrix(_slope_angle(point.x - before_x, point.z - before_z))
+                    add(number, name, turn + (_single(point.x * 50.0), 0.0, _single(point.z * 50.0)))
+                    before_x, before_z = point.x, point.z
+                    number += 1
         t.models = models
         t.objects = objects
         return 0
@@ -1010,7 +1103,7 @@ class DeWrp:
             for _ in range(256 if v == 1 else 512):
                 files.append(WRP_LayerFile(_fixed(r.take(32))))
         else:
-            for _ in range(r.i32()):
+            for _ in _endless(r.i32()):
                 if v in _WVR8_BODY:
                     length = r.u32()
                     entry = WRP_LayerFile()
@@ -1026,20 +1119,25 @@ class DeWrp:
         if v == 9 and r.u32():
             return WrpError.VBS2_MULTI_LAYERS
         count = len(files) & 0xFFFF
-        if count and t.layer_indices is not None and len(t.layer_indices):
-            if v == 4:
-                top = max((i for i in t.layer_indices if i != 0xFFFF), default=0)
-            else:
-                top = max(t.layer_indices)
-            if top > count:
-                self._printerr('Max index is %u, this index is %u\n' % (count, top))
-                return WrpError.ILLEGAL_LAYER_INDEX
+        indices = t.layer_indices
+        if (count and indices is not None and len(indices) and not t.layers_flat
+                and max(indices) > count):
+            # the first index that is too high is the one reported
+            for index in indices:
+                if index > count and (v != 4 or index != 0xFFFF):
+                    self._printerr('Max index is %u, this index is %u\n' % (count, index))
+                    return WrpError.ILLEGAL_LAYER_INDEX
         return 0
 
     def _read_oprw(self, r: _Reader, t: _Terrain) -> int:
         v = t.version
-        if v in (32, 33) and not t.dayz32:
-            raise _Thrown('vbs2 OPRW%d terrains are not supported' % v)
+        vbs = v in (32, 33) and not t.dayz32
+        table = b''
+        if vbs:
+            # a table of 128 bytes, 136 more, two floats and a byte
+            table = r.take(128)
+            r.take(145)
+            t.header_raw = bytes(r.data[:r.pos])
         lx, ly = t.layer_dims
         mx, my = t.map_dims
         lzo = v >= 24
@@ -1050,12 +1148,20 @@ class DeWrp:
             # (the sound map) per map cell, which shows as a deeper tree.
             start = r.pos
             try:
-                values, uniform = _quadtree(r, typecode, lx, ly)
+                try:
+                    values, uniform = _quadtree(r, typecode, lx, ly)
+                except _Code:
+                    if (mx, my) == (lx, ly):
+                        raise
+                    r.pos = start
+                    values, uniform = _quadtree(r, typecode, mx, my)
             except _Code:
-                if (mx, my) == (lx, ly):
-                    raise
-                r.pos = start
-                values, uniform = _quadtree(r, typecode, mx, my)
+                # a bad offsets grid is 19, any other bad grid 20
+                raise _Code(WrpError.BAD_PACKED_GRID if typecode == 'I'
+                            else WrpError.COMPRESSION) from None
+            t.packed[label] = bytes(r.data[start:r.pos])
+            if label == 'layer indices':
+                t.layers_flat = uniform is not None
             if uniform:
                 self._warn('%s quadtree is uncompressed' % label)
             return values
@@ -1100,7 +1206,9 @@ class DeWrp:
         if code:
             return code
         self._print('Object Templates...\n')
-        t.models = [WRP_ObjectFilename(r.asciiz()) for _ in range(r.i32())]
+        t.models = models = []
+        for _ in _endless(r.i32()):
+            models.append(WRP_ObjectFilename(r.asciiz()))
 
         if not new:     # OFP: the objects run to the end, followed by -1
             size = r.remaining() - 4
@@ -1118,13 +1226,17 @@ class DeWrp:
         if count == 1 and mode == -1:
             raise _Thrown('with no roads and only one land class present makes detection of a '
                           'dayz vs arma2 wrp impossible\n')
-        for _ in range(max(count, 0)):
+        for _ in _endless(count):
             entry = WrpLandClass(r.asciiz(), r.asciiz())
             try:
-                entry.position = r.floats(3)
+                raw = r.take(12)
+                if any(map(_faulty, struct.unpack('<3I', raw))):
+                    self._printerr('posn is not a float\r\n')
+                    raise _Eof()
             except _Eof:
                 self._printerr('\ncannot detect if wrp land classes are dayz or arma\n')
                 raise _Code(WrpError.GENERIC) from None
+            entry.position = struct.unpack('<3f', raw)
             entry.object_id, mode = _read_object_id(r, mode)
             t.land_classes.append(entry)
 
@@ -1134,22 +1246,27 @@ class DeWrp:
         self._print('mapOffsets...\r\n')
         t.map_offsets = grid('mapOffsets', 'I')
         t.size_of_mapinfo = r.u32()
-        self._print('persistence table...\n')
-        t.persistent = _compressed_array(r, 'B', lx * ly, lzo)
-        self._print('subdivision hints...\n')
-        t.subdivision_hints = _compressed_array(r, 'B', mx * my, lzo)
+        if vbs:
+            t.vbs_block = r.take(struct.unpack_from('<I', table, 124)[0])
+        else:
+            self._print('persistence table...\n')
+            t.persistent = _compressed_array(r, 'B', lx * ly, lzo)
+            self._print('subdivision hints...\n')
+            t.subdivision_hints = _compressed_array(r, 'B', mx * my, lzo)
         t.max_object_id = r.u32()
 
         self._print('Road Network ...\n')
         size = r.u32()
         start = r.pos
-        for x in range(lx):         # column by column
-            for y in range(ly):
+        # Column by column.  The outer count is the second layer dimension, the
+        # inner one the first (the same number in every terrain seen).
+        for x in range(ly):
+            for y in range(lx):
                 nparts = r.i32()
-                if nparts <= 0:
+                if not nparts:
                     continue
                 cell = RoadCell(x, y)
-                for _ in range(nparts):
+                for _ in _endless(nparts):
                     part = RoadPart()
                     npos = r.u16()
                     flat = r.floats(3 * npos)
@@ -1160,8 +1277,10 @@ class DeWrp:
                     part.name = r.asciiz()
                     part.matrix = r.floats(12)
                     if npos > 4:
-                        raise _Thrown('unusual number of connection Points (%d) in road cell @ '
-                                      '%d,%d for %s\n' % (npos, x, y, part.name))
+                        # the cell is named inner index first
+                        self._printerr('unusual number of connection Points (%d) in road cell @ '
+                                       '%d,%d for %s\n' % (npos, y, x, part.name))
+                        raise _Code(WrpError.GENERIC)
                     cell.parts.append(part)
                 t.road_cells.append(cell)
         if r.pos - start != size:
@@ -1173,7 +1292,7 @@ class DeWrp:
         code = self._read_objects(r, t, t.size_of_objects)
         if code:
             return code
-        self._read_mapinfo(r, t, 1 if mode == 1 else 2 if v == 23 else 0)
+        self._read_mapinfo(r, t, 1 if mode == 1 else 2 if v == 23 else 3 if vbs else 0)
         return 0
 
     def _read_objects(self, r: _Reader, t: _Terrain, size: int) -> int:
@@ -1260,40 +1379,116 @@ class DeWrp:
         return self.wrp_Create(path, version)
 
     def wrp_Create(self, path: Union[str, os.PathLike], version: int = -1) -> int:
-        """
-
-        Write the open terrain as ``version`` (-1: the version it was read as).
-        Only the unbinarised targets are written here: 4 (4WVR), 8 (8WVR), 101
-        (1WZD) and 27 (0WZD in its 8WVR layout); any other target returns 21
-        ("cannot convert wrp").  An 8WVR, 0WZD or 1WZD written back as itself is
-        byte for byte the file that was read.  Returns 0, 3 when the file cannot
-        be created, 11 when nothing is open.
+        """Write the open terrain as ``version`` (-1: the version it was read as).
+        ``.wrp`` is added to a name that does not end with it.
+        The unbinarised targets are 4 (4WVR), 8 (8WVR), 101 (1WZD) and 27 (0WZD
+        in its 8WVR layout); an 8WVR, 0WZD or 1WZD written back as itself is byte
+        for byte the file that was read.  A binarised (OPRW) terrain can only be
+        written as the version it was read as: its packed grids go out as they
+        were stored, the other tables are packed again (without compression, so
+        the file is valid but larger).  Any other target returns 21 ("cannot
+        convert wrp").  Returns 0, 3 when the file cannot be created, 11 when
+        nothing is open.
         """
         t = self._t
-        path = os.fspath(path)
-        if not os.path.splitext(path)[1]:
+        shown = path = os.fspath(path)
+        if os.path.splitext(path)[1].lower() != '.wrp':
             path += '.wrp'
         if t is None:
-            self._printerr('\n%s: no wrp is open\n' % path)
+            self._printerr('\n%s: no wrp is open\n' % shown)
             return 11
         if version in (-1, 0):
             version = 27 if t.version == 8 and t.magic == b'0WZD' else t.version
-        if version not in (4, 8, 27, 101):
-            return self.ExitMessage(path, WrpError.CANNOT_CONVERT)
+        binarised = t.magic == b'OPRW' and version == t.version
+        if version not in (4, 8, 27, 101) and not binarised:
+            return self.ExitMessage(shown, WrpError.CANNOT_CONVERT)
 
         def body() -> int:
-            blob = _write_unbinarised(t, version)
+            if binarised:
+                blob = _write_oprw(t)
+            else:
+                for label in ('Elevations...\r\n', 'layer indices...\n', 'layer files...\n', 'Objects...\n'):
+                    self._print(label)
+                blob = _write_unbinarised(t, version)
             try:
                 with open(path, 'wb') as fh:
                     fh.write(blob)
             except OSError:
-                return self.ExitMessage(path, WrpError.BAD_FILE)
+                return self.ExitMessage(shown, WrpError.BAD_FILE)
             return 0
 
-        return self._guard(path, body)
+        return self._guard(shown, body)
 
     def wrp_CreateFromPew(self, version: int, pew, callback: PrintCallback = None) -> int:
-        raise NotImplementedError('DeWrp::wrp_CreateFromPew')
+        """Make the open terrain an 8WVR built from a pew project: its heights, the
+        first layer's material indexes and materials, and the valid objects.
+        Nothing is written (see :meth:`wrp_Create`).  Returns 0, 1 when the
+        project has no layer, 21 for a ``version`` other than 8 or a layer more
+        than 32 times coarser than the heights, 22 for an object without template.
+
+        The layer cell size is the grid size times the layer's coarseness; the
+        first material (the sea) is left out and, when written, the one after it
+        goes out as the blank entry, so the stored indexes point one material
+        further than they did in the project; a first layer that has no
+        materials gives all zero indexes and no layer files; the template names
+        are made lower case in the project itself.
+        """
+        packet: list = []
+        if not pew.pew_get_packet(packet):
+            (self.err_callback or sys.stderr.write)('no pew layers exist\n')
+            return 1
+        self._callback = callback
+        if version != 8:
+            return int(WrpError.CANNOT_CONVERT)
+        elevation = pew.pew_get_elevations()
+        layer = pew.pew_get_layer()
+        if layer is None or layer.shift > 5:
+            return int(WrpError.CANNOT_CONVERT)
+        lx, ly = packet[0].first, packet[0].second
+        self._print('...Header\r\n')
+        self.Close()
+        t = _Terrain()
+        t.version = 8
+        t.magic = b'8WVR'
+        t.layer_dims = (lx, ly)
+        t.map_dims = (elevation.dims.first, elevation.dims.second)
+        t.layer_res = _single(pew.pew_get_gridsize() * (1 << layer.shift))
+        ratio = t.map_dims[0] // lx if lx else 0
+        t.map_res = _single(t.layer_res / ratio) if ratio else 0.0
+        self._t = t
+        self._source_version = 8
+        self._print('...Elevations\r\n')
+        t.elevations = array('f', elevation.data)
+        self._print('...layers\r\n')
+        t.layer_indices = array('H', bytes(2 * lx * ly))
+        if layer.default:
+            # the project's grid is stored row by row, the terrain's the other way round
+            source = layer.indexes
+            target = t.layer_indices
+            at = 0
+            for row in range(ly):
+                for column in range(lx):
+                    target[row + ly * column] = source[at] & 0xFFFF
+                    at += 1
+            folder = pew.pew_get_data_path() or ''
+            if folder:
+                folder += '\\'
+            t.layer_files = [WRP_LayerFile(_ascii_lower(folder + material.name))
+                             for material in list(layer.materials)[1:]]
+        self._print('...Objects\r\n')
+        objects: list = []
+        t.objects = objects
+        node = pew.pew_get_objects().pewobject_GetFirstValid()
+        while node is not None:
+            template = pew.pew_get_template(int(node.template_id))
+            if template is None:
+                objects.append(WRP_Object(node.id, node.template_id, '', tuple(node.matrix._floats())))
+                return int(WrpError.NO_TEMPLATE)
+            template.filename = _ascii_lower(template.filename)
+            objects.append(WRP_Object(node.id, node.template_id, template.filename,
+                                      tuple(node.matrix._floats())))
+            node = pew.pew_get_objects().pewobject_GetNextValid(node)
+        return 0
 
     # -- header ------------------------------------------------------------------------
 
@@ -1451,9 +1646,16 @@ class DeWrp:
         """The number of objects."""
         return len(self._t.objects) if self._t else 0
 
-    def wrp_get_object_name(self, index: int) -> Optional[str]:
-        obj = self._table('objects', index)
-        return obj.name if obj is not None else None
+    def wrp_get_object_name(self, object_id: int) -> str:
+        """The p3d of the first object with this id (not index); '' when there is none.
+        """
+        t = self._t
+        if t is not None:
+            for obj in t.objects:
+                if obj.id == object_id:
+                    index = obj.model_index
+                    return t.models[index].name if 0 <= index < len(t.models) else ''
+        return ''
 
     def wrp_get_land_class(self, index: Optional[int] = None):
         """The land classes: the list, or one entry."""
@@ -1471,15 +1673,14 @@ class DeWrp:
         """The number of road parts."""
         return sum(len(c.parts) for c in self._t.road_cells) if self._t else 0
 
-    def wrp_get_demo_road_net(self) -> bytes:
+    def wrp_get_demo_road_net(self) -> list:
+        """The road nets of a 1WVR, as :class:`WVR1_RoadNet`.
         """
-
-        The road nets of a 1WVR are not decoded: the raw bytes are returned.
-        """
-        return self._t.demo_roads_raw if self._t else b''
+        return self._t.demo_road_nets if self._t else []
 
     def wrp_get_demo_road_net_count(self) -> int:
-        return 0
+        """The number of road nets."""
+        return len(self._t.demo_road_nets) if self._t else 0
 
     def wrp_get_mapinfo(self, index: Optional[int] = None):
         """The map info records: the list, or one entry."""
@@ -1494,7 +1695,10 @@ class DeWrp:
         return len(MAPINFO_TYPES)
 
     def wrp_get_mapinfo_structype(self, type_id: int) -> int:
-        mode = 1 if self.wrp_is_dayz() else 2 if self.wrp_GetVersion() == 23 else 0
+        """The record layout of a map info type; -1 when unknown."""
+        version = self.wrp_GetVersion()
+        mode = (1 if self.wrp_is_dayz() else 2 if version == 23
+                else 3 if version in (32, 33) else 0)
         return _mapinfo_struct_type(type_id, [mode])
 
     def wrp_get_mapinfo_type_str(self, type_id: int) -> str:
@@ -1521,11 +1725,13 @@ class DeWrp:
             self._fn_layers_only = bool(index & 0x10)
             self._fn_stage = 1 if index & 8 else 0
             self._fn_iter = None
+        self._fn_last = None
         while self._fn_stage <= 3:
             if self._fn_iter is None:
                 self._fn_iter = self._names_of_stage(t, self._fn_stage)
-            for name in self._fn_iter:
-                return name
+            for record in self._fn_iter:
+                self._fn_last = record
+                return record.name
             self._fn_iter = None
             if self._fn_stage == 0 and self._fn_layers_only:
                 self._fn_stage = 4
@@ -1536,14 +1742,39 @@ class DeWrp:
         return None
 
     @staticmethod
-    def _names_of_stage(t: _Terrain, stage: int) -> Iterator[str]:
+    def _names_of_stage(t: _Terrain, stage: int) -> Iterator:
+        """The records of one stage of the walk; each has the file in ``name``."""
         if stage == 0:
-            return (f.name for f in t.layer_files if f.name)
+            return (f for f in t.layer_files if f.name)
         if stage == 1:
-            return (m.name for m in t.models if m.name)
+            return (m for m in t.models if m.name)
         if stage == 2:
-            return (p.name for c in t.road_cells for p in c.parts if p.name)
-        return (lc.name for lc in t.land_classes)
+            return (p for c in t.road_cells for p in c.parts if p.name)
+        # land class p3d names are handed out without skipping empty ones
+        return iter(t.land_classes)
+
+    def wrp_SetFilename(self, name: str) -> bool:
+        """Rename the file :meth:`wrp_GetFilenames` returned last.
+
+        The layer splitter repoints the rvmats this way before writing the wrp.
+        """
+        record = self._fn_last
+        if record is None:
+            return False
+        record.name = str(name)
+        t = self._t
+        if self._fn_stage == 1 and t is not None and isinstance(t.objects, list):
+            # the objects of an unbinarised terrain carry their own copy of the name
+            users = getattr(t, '_model_users', None)
+            if users is None or users[0] != (len(t.models), len(t.objects)):
+                by_model: dict = {}
+                for obj in t.objects:
+                    by_model.setdefault(obj.model_index, []).append(obj)
+                users = t._model_users = ((len(t.models), len(t.objects)), by_model,
+                                          {id(m): i for i, m in enumerate(t.models)})
+            for obj in users[1].get(users[2].get(id(record), -1), ()):
+                obj.name = record.name
+        return True
 
     def wrp_filenames(self, flags: int = WrpFilenames.RESTART) -> list:
         """Every name :meth:`wrp_GetFilenames` yields for ``flags``."""
@@ -1673,10 +1904,67 @@ def _read_object_id(r: _Reader, mode: int) -> tuple:
     return r.u64(), 1
 
 
-def _heading_matrix(degrees: float) -> tuple:
-    a = math.radians(degrees)
-    c, s = math.cos(a), math.sin(a)
-    return (c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c)
+def _heading_matrix(angle: float) -> tuple:
+    c, s = _single(math.cos(angle)), _single(math.sin(angle))
+    return (c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c)
+
+
+def _slope_angle(dx: float, dz: float) -> float:
+    """atan(dx / dz) in single precision, a division by zero included."""
+    dx, dz = _single(dx), _single(dz)
+    if dz:
+        return math.atan(_single(dx / dz))
+    if not dx or dx != dx:
+        return math.nan
+    return math.atan(math.copysign(math.inf, dx) * math.copysign(1.0, dz))
+
+
+def _replace_ext(name: str, ext: str) -> str:
+    """Replace the extension; nothing is done to a name that ends in a slash."""
+    if name[-1:] in ('\\', '/'):
+        return name
+    cut = max(name.rfind('\\'), name.rfind('/')) + 1
+    dot = name.rfind('.', cut)
+    return (name if dot < 0 else name[:dot]) + '.' + ext
+
+
+def _read_demo_road_nets(r: _Reader) -> list:
+    """The road nets of a 1WVR: 64 byte headers, each followed by 32 byte points up
+    to one whose two coordinates are zero; a header named EndOfNets closes the list.
+
+    The headers and points must carry one of a handful of known constants; anything
+    else is refused.
+    """
+    nets: list = []
+    while r.remaining():
+        head = r.take(64)
+        name = _fixed(head)
+        if _ascii_lower(name) == 'endofnets':
+            break
+        words = struct.unpack('<16I', head)
+        height = struct.unpack_from('<f', head, 52)[0]
+        net = WVR1_RoadNet(name, words[11], head)
+        nets.append(net)
+        while True:
+            rec = r.take(32)
+            x, z, _, y = struct.unpack_from('<4f', rec, 0)
+            if x == 0.0 and z == 0.0:
+                break
+            net.subnets.append(WVR1_RoadSubnet(x, z, rec))
+            colours = struct.unpack_from('<2I', rec, 24)
+            if colours[0] != 4625178 or colours[1] not in (7550816, 9963384):
+                raise _Thrown('unknown wvr1 color value')
+            if height != y:
+                raise _Thrown('wvr1 tripletY not same')
+        if words[6] not in (13472000, 13944320):
+            raise _Thrown('Unknown wvr1 roadnet value')
+        if words[7:11] != (12571648, 71, 0, 6945712):
+            raise _Thrown('\r\nUnknown wvr1 roadnet value\r\n')
+        if words[11] > 2:
+            raise _Thrown('Unknown wvr1 roadnet type')
+        if words[15] not in (1080033280, 1083179008, 1085276160):
+            raise _Thrown('Unknown wvr1 roadnet int')
+    return nets
 
 
 def _write_unbinarised(t: _Terrain, version: int) -> bytes:
@@ -1714,8 +2002,9 @@ def _write_unbinarised(t: _Terrain, version: int) -> bytes:
     out += _le_bytes(elevations)
     out += _le_bytes(indices)
     out += struct.pack('<I', len(files))
-    for f in files:
-        name = f.name.encode('utf-8')
+    for i, f in enumerate(files):
+        # an 8WVR's first layer file is the sea: it is written blank whatever it holds
+        name = b'' if version == 8 and i == 0 else f.name.encode('utf-8')
         if name:
             out += struct.pack('<I', len(name)) + name + struct.pack('<I', 0)
         else:
@@ -1735,6 +2024,124 @@ def _write_unbinarised(t: _Terrain, version: int) -> bytes:
             out += name
     tail = t.object_tail
     out += tail if tail is not None and len(tail) == 56 else bytes(56)
+    return bytes(out)
+
+
+def _pack_array(values: Optional[array], typecode: str, count: int, lzo: Optional[bool]) -> bytes:
+    """The writing side of :func:`_compressed_array`."""
+    raw = _le_bytes(values) if values is not None else b''
+    size = array(typecode).itemsize * count
+    if len(raw) != size:
+        raise _Code(WrpError.CANNOT_CONVERT)
+    if lzo is None or size < 1024:
+        return raw
+    return lzo1x_compress_stored(raw) if lzo else lzss_compress(raw)
+
+
+def _asciiz(text: str) -> bytes:
+    try:
+        return text.encode('utf-8') + b'\0'
+    except UnicodeEncodeError:
+        return text.encode('latin-1', 'replace') + b'\0'
+
+
+def _write_oprw(t: _Terrain) -> bytes:
+    """A binarised terrain as the version it was read as (see :meth:`DeWrp.wrp_Create`)."""
+    v = t.version
+    lx, ly = t.layer_dims
+    mx, my = t.map_dims
+    lzo = v >= 24
+    new = v >= 17
+    u32 = struct.Struct('<I').pack
+    wide = bool(t.is_dayz)
+    out = bytearray(t.header_raw)
+
+    def grid(label: str) -> bytes:
+        raw = t.packed.get(label)
+        if raw is None:
+            raise _Code(WrpError.CANNOT_CONVERT)
+        return raw
+
+    def object_id(value: int) -> bytes:
+        return struct.pack('<Q', value) if wide else u32(value & 0xFFFFFFFF)
+
+    if new:
+        out += grid('Geography flags') + grid('EnvSounds')
+    else:
+        out += _pack_array(t.geography, 'I', lx * ly, lzo)
+        out += _pack_array(t.env_sounds, 'B', lx * ly, lzo)
+    out += struct.pack('<i', len(t.peaks))
+    for peak in t.peaks:
+        out += struct.pack('<3f', *peak)
+    out += grid('layer indices') if new else _pack_array(t.layer_indices, 'H', lx * ly, lzo)
+    if t.dayz32:
+        raw = t.cell_image.raw if t.cell_image is not None else b''
+        out += u32(len(raw)) + _pack_array(array('B', raw), 'B', len(raw), True)
+    elif not new:
+        out += _pack_array(t.clutter, 'I', lx * ly, lzo)
+    elif v < 24:
+        out += _pack_array(t.clutter, 'H', lx * ly, lzo)
+    else:
+        out += _pack_array(t.clutter, 'B', mx * my, lzo)
+    if v >= 18 and not t.dayz32:
+        out += _pack_array(t.texture_mapping, 'B', mx * my, lzo)
+    out += _pack_array(t.elevations, 'f', mx * my, lzo)
+    out += struct.pack('<i', len(t.layer_files))
+    for i, f in enumerate(t.layer_files):
+        # from OPRW 17 on the first layer file goes out without its name
+        out += (b'\0' if new and i == 0 else _asciiz(f.name)) + bytes((f.flag & 0xFF,))
+    out += struct.pack('<i', len(t.models))
+    for m in t.models:
+        out += _asciiz(m.name)
+
+    record = 64 if t.dayz32 else 60 if new else 56
+    pack = struct.Struct('<II12f').pack
+    objects = bytearray()
+    for obj in t.objects:
+        objects += pack(obj.id & 0xFFFFFFFF, obj.model_index & 0xFFFFFFFF, *obj.matrix)
+        if record >= 60:
+            objects += u32(obj.flags & 0xFFFFFFFF)
+        if record == 64:
+            objects += u32(obj.extra & 0xFFFFFFFF)
+    if not new:
+        return bytes(out + objects + u32(0xFFFFFFFF))
+
+    out += struct.pack('<i', len(t.land_classes))
+    for lc in t.land_classes:
+        out += _asciiz(lc.class_name) + _asciiz(lc.name) + struct.pack('<3f', *lc.position)
+        out += object_id(lc.object_id)
+    mapinfo = b''.join(info.data for info in t.mapinfo)
+    out += grid('ObjectOffsets') + u32(len(objects))
+    out += grid('mapOffsets') + u32(len(mapinfo))
+    if v in (32, 33) and not t.dayz32:
+        out += t.vbs_block
+    else:
+        out += _pack_array(t.persistent, 'B', lx * ly, lzo)
+        out += _pack_array(t.subdivision_hints, 'B', mx * my, lzo)
+    out += u32(t.max_object_id)
+
+    cells = {(c.x, c.y): c for c in t.road_cells}
+    roads = bytearray()
+    empty = u32(0)
+    for x in range(ly):
+        for y in range(lx):
+            cell = cells.get((x, y))
+            if cell is None:
+                roads += empty
+                continue
+            roads += struct.pack('<i', len(cell.parts))
+            for part in cell.parts:
+                count = len(part.positions)
+                roads += struct.pack('<H', count)
+                for position in part.positions:
+                    roads += struct.pack('<3f', *position)
+                if v >= 24:
+                    roads += bytes(part.types).ljust(count, b'\0')[:count]
+                roads += object_id(part.object_id) + _asciiz(part.name)
+                roads += struct.pack('<12f', *part.matrix)
+    out += u32(len(roads)) + roads
+    out += objects
+    out += mapinfo
     return bytes(out)
 
 

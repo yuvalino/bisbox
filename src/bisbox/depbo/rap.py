@@ -1764,11 +1764,13 @@ class Rapify:
                 self._file_iter = 1
                 e = root._get('surfaceInfo', RapType.ANY)
                 if e is not None:
+                    self._file_entry = e
                     return _pub(e._value)
             elif state == 1:
                 self._file_iter = 2
                 e = root._get('nextPass', RapType.ANY)
                 if e is not None:
+                    self._file_entry = e
                     return _pub(e._value)
             elif state == 2:
                 self._file_iter = 3
@@ -1780,8 +1782,17 @@ class Rapify:
                     cls = cls.rpe_get_next_class()
                     self._file_class = cls
                     if e is not None and e._value[:1] != '#':
+                        self._file_entry = e
                         return _pub(e._value)
                 return None
+
+    def SetFilename(self, name: str) -> bool:
+        """Replaces the file name GetFilenames returned last."""
+        e = getattr(self, '_file_entry', None)
+        if e is None:
+            return False
+        e._value = _lat(name)
+        return True
 
     def rap_get_seen(self) -> int:
         """RapSeen bits of the last parse."""

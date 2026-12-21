@@ -106,7 +106,10 @@ class Reader:
         return _F32.unpack_from(self.data, p)[0]
 
     def bool8(self, name: Optional[str] = None) -> bool:
-        return bool(self.u8())
+        # (bools are not range checked: a byte other than 0 and 1 is kept as
+        # it is, and written back as that)
+        value = self.u8()
+        return value if value > 1 else bool(value)
 
     def vec3(self, name: Optional[str] = None) -> Vec3:
         p = self._need(12)
@@ -570,6 +573,7 @@ class OdolUVSet:
     raw: bytes = b""
     count: int = 0
     packed: bool = False
+    header: bytes = b""           # the four range floats, bit exact
 
     def coords(self) -> List[Tuple[float, float]]:
         """Decoded (u, v) pairs."""
@@ -592,13 +596,14 @@ class OdolUVSet:
 
 def unpack_normal(packed: int) -> Vec3:
     """Decode a 10:10:10 packed normal (ODOL >= 45)."""
-    def comp(v: int) -> float:
+    def comp(v: int) -> int:
         v &= 0x3FF
-        if v > 511:
-            v -= 1024
-        return v * (-1.0 / 511.0)
-    x = comp(packed)
-    return (x, comp(packed >> 10), comp(packed >> 20) if x else 0.0)
+        return v - 1024 if v > 511 else v
+    k = -1.0 / 511.0
+    x, y, z = comp(packed), comp(packed >> 10), comp(packed >> 20)
+    # (zero x and y stay +0.0; z is only filled in when x is non-zero, and
+    # is then -0.0 for a zero component)
+    return (x * k if x else 0.0, y * k if y else 0.0, z * k if x else 0.0)
 
 
 @dataclass
@@ -638,6 +643,8 @@ class OdolLod:
     uv_sets: List[OdolUVSet] = field(default_factory=list)
     points: List[Vec3] = field(default_factory=list)
     normals: List[Vec3] = field(default_factory=list)
+    points_raw: bytes = b""          # the stored tables, bit exact
+    normals_raw: bytes = b""
     minmax_raw: bytes = b""
     minmax_count: int = 0
     vertex_bone_refs: bytes = b""
@@ -841,6 +848,9 @@ class OdolReader:
                 self.errmsg("%d bytes\n" % r.remaining())
                 return 7, m
         else:
+            # (these files end with a few more bytes; having none is an error)
+            if r.eof():
+                raise P3dError(12)
             m.residue = r.data[r.pos:]
         return 0, m
 
@@ -1193,6 +1203,7 @@ class OdolReader:
         def uvset() -> OdolUVSet:
             uv = OdolUVSet()
             if ver > 43:
+                uv.header = r.data[r.pos:r.pos + 16]
                 uv.min_u, uv.min_v, uv.max_u, uv.max_v = r.floats(4)
                 uv.packed = True
                 uv.raw, uv.count = arr(4, flags | CA_FILL, True)
@@ -1208,12 +1219,15 @@ class OdolReader:
             return 28
         raw, cnt = arr(12, flags, True)
         lod.points = _vec3s(raw, cnt)
+        lod.points_raw = raw
         if flags & CA_LZO:
             raw, cnt = arr(4, flags | CA_FILL, True)
+            lod.normals_raw = raw
             lod.normals = [unpack_normal(v) for v in _unpack("I", raw, cnt)]
             lod.minmax_raw, lod.minmax_count = arr(8, flags, False)
         else:
             raw, cnt = arr(12, flags | CA_FILL, True)
+            lod.normals_raw = raw
             lod.normals = _vec3s(raw, cnt)
             lod.minmax_raw, lod.minmax_count = arr(24, flags, False)
         lod.vertex_bone_refs, _ = arr(12, flags, False)
@@ -1346,3 +1360,353 @@ def _remove_ext(path: str) -> str:
     if dot > cut:
         return path[:dot]
     return path
+
+
+# ---------------------------------------------------------------------------
+# writer
+# ---------------------------------------------------------------------------
+
+
+def _compress(raw: bytes, flags: int) -> bytes:
+    if flags & CA_LZO:
+        from ._lz import lzo1x_999_compress
+        return lzo1x_999_compress(raw)
+    if flags & CA_LZSS:
+        from .pbo import lzss_compress
+        return lzss_compress(raw)
+    raise P3dTextError("unknown compression type")
+
+
+def write_array(out: bytearray, raw: bytes, elsize: int, flags: int) -> None:
+    """The all-purpose array writer (the inverse of :func:`read_array`).
+
+    An array of identical elements is stored as one element when the flags
+    allow a fill byte; a block of 1024 bytes or more is compressed (from v64
+    on any block, but only when that makes it smaller)."""
+    count = len(raw) // elsize if elsize else 0
+    if flags & CA_COUNT_SHORT:
+        out += _U16.pack(count & 0xFFFF)
+    if flags & CA_COUNT_LONG:
+        out += _U32.pack(count & 0xFFFFFFFF)
+    if flags & CA_FILL:
+        if count and raw == raw[:elsize] * count:
+            out.append(1)
+            out += raw[:elsize]
+            return
+        out.append(0)
+    if not count:
+        return
+    if flags & 3:
+        if flags & CA_EXPLICIT:
+            packed = _compress(raw, flags)
+            if len(packed) < len(raw):
+                out.append(2)
+                out += packed
+            else:
+                out.append(0)
+                out += raw
+            return
+        if len(raw) >= 0x400:
+            out += _compress(raw, flags)
+            return
+    out += raw
+
+
+def _asciiz(text: str) -> bytes:
+    return text.encode("latin-1", "replace") + b"\0"
+
+
+def _floats(values) -> bytes:
+    return struct.pack("<%df" % len(values), *values)
+
+
+def _ints(fmt: str, values) -> bytes:
+    if fmt == "H":
+        return struct.pack("<%dH" % len(values), *[v & 0xFFFF for v in values])
+    return struct.pack("<%dI" % len(values), *[v & 0xFFFFFFFF for v in values])
+
+
+class OdolWriter:
+    """Writes what :class:`OdolReader` reads: everything behind the header."""
+
+    def __init__(self, version: int, dayz: bool = False):
+        self.version = version
+        self.dayz = bool(dayz)
+        if version < 64:
+            self.flags = CA_COUNT_LONG | (CA_LZSS if version <= 43 else CA_LZO)
+        else:
+            self.flags = CA_EXPLICIT | CA_COUNT_LONG | CA_LZO
+
+    def write(self, out: bytearray, m: OdolModel) -> None:
+        """Append the model to ``out`` (which already holds the file header:
+        the lod address tables are file offsets)."""
+        ver = self.version
+        n = len(m.resolutions)
+        out += _floats(m.resolutions)
+        self._model_info(out, m.info, n)
+        out.append(int(m.has_anims) & 0xFF)
+        if m.has_anims:
+            self._animations(out, m.animations)
+        tables = len(out)
+        starts = list(m.lod_start) + [0] * (n - len(m.lod_start))
+        ends = list(m.lod_end) + [0] * (n - len(m.lod_end))
+        if n:
+            out += bytes(8 * n)
+            out += bytes(int(fi.use_default) & 0xFF for fi in m.face_indicators)
+            for fi in m.face_indicators:
+                if not fi.use_default:
+                    out += _U32.pack(fi.face_count)
+                    out += fi.data
+        for lod in m.lods:
+            if 0 <= lod.index < n:
+                starts[lod.index] = len(out)
+            self._lod(out, lod)
+            if 0 <= lod.index < n:
+                ends[lod.index] = len(out)
+        if ver >= 56:
+            out += m.residue
+        if n:
+            out[tables:tables + 8 * n] = _ints("I", starts[:n]) + _ints("I", ends[:n])
+
+    # -- model info --------------------------------------------------------
+    def _model_info(self, out: bytearray, mi: ModelInfo, n_lods: int) -> None:
+        ver = self.version
+        out += _U32.pack(mi.index)
+        out += _floats((mi.mem_lod_sphere, mi.geo_lod_sphere))
+        out += struct.pack("<3I", mi.remarks, mi.and_hints, mi.or_hints)
+        out += _floats(mi.aiming_center)
+        out += struct.pack("<2I", mi.map_icon_color, mi.map_selected_color)
+        out += _floats((mi.view_density,))
+        out += _floats(mi.bbox_min) + _floats(mi.bbox_max)
+        if ver >= 70:
+            out += _floats((mi.lod_density_coef,))
+        if ver >= 71:
+            out += _floats((mi.draw_importance,))
+        if ver >= 52:
+            out += _floats(mi.bbox_visual_min) + _floats(mi.bbox_visual_max)
+        out += _floats(mi.bounding_center) + _floats(mi.geometry_center)
+        out += _floats(mi.center_of_mass) + _floats(mi.inv_inertia)
+        out += bytes((int(mi.auto_center) & 0xFF, int(mi.lock_auto_center) & 0xFF,
+                      int(mi.can_occlude) & 0xFF, int(mi.can_be_occluded) & 0xFF))
+        if self.dayz or ver >= 73:
+            out.append(int(mi.disable_cover) & 0xFF)
+        if ver >= 41:
+            if self.dayz:
+                out += _U32.pack(mi.thermal_extra)
+                if ver >= 56:
+                    out += _I32.pack(mi.min_lod)
+            out += _floats(mi.thermal)
+        out.append(int(mi.force_not_alpha_model) & 0xFF)
+        out += _U32.pack(mi.sb_source)
+        out.append(int(mi.prefer_shadow_volume) & 0xFF)
+        if ver >= 48:
+            out += _floats((mi.shadow_offset,))
+        out.append(int(mi.animated) & 0xFF)
+        sk = mi.skeleton
+        out += _asciiz(sk.name)
+        if sk.name:
+            out.append(int(sk.is_discrete) & 0xFF)
+            out += _U32.pack(len(sk.bones))
+            for bone in sk.bones:
+                out += _asciiz(bone.name) + _asciiz(bone.parent)
+            if ver >= 43:
+                out.append(sk.pivots_name_obsolete & 0xFF)
+        out.append(mi.map_type & 0xFF)
+        write_array(out, _floats(mi.mass_array), 4, self.flags)
+        out += _floats((mi.mass, mi.inv_mass, mi.armor, mi.inv_armor))
+        if ver >= 72:
+            out += _floats((mi.explosion_shielding,))
+        out += mi.byte_indices
+        out += _U32.pack(mi.min_shadow)
+        out.append(int(mi.can_blend) & 0xFF)
+        out += _asciiz(mi.class_type) + _asciiz(mi.destruct_type)
+        out.append(int(mi.frequent) & 0xFF)
+        if self.dayz and ver >= 55:
+            out.append(int(mi.avoid_grass_update) & 0xFF)
+        out += _U32.pack(mi.always0)
+        if ver >= 58 and not self.dayz and n_lods:
+            for entry in mi.preferred_shadow_lods:
+                out += struct.pack("<3i", *entry)
+
+    def _animations(self, out: bytearray, an: OdolAnimations) -> None:
+        out += _I32.pack(len(an.classes))
+        for ac in an.classes:
+            out += _U32.pack(ac.type) + _asciiz(ac.name) + _asciiz(ac.source) + ac.data
+        out += _U32.pack(len(an.bones2anims))
+        for bones in an.bones2anims:
+            out += _U32.pack(len(bones))
+            for indices in bones:
+                write_array(out, _ints("I", indices), 4, CA_COUNT_LONG)
+        for row in an.anims2bones:
+            for ab, ac in zip(row, an.classes):
+                out += _I32.pack(ab.bone_index)
+                if ab.bone_index != -1 and ac.type < 8:
+                    out += _floats(ab.axis_pos) + _floats(ab.axis_dir)
+
+    # -- one LOD -----------------------------------------------------------
+    def _lod(self, out: bytearray, lod: OdolLod) -> None:
+        ver, flags = self.version, self.flags
+        out += _I32.pack(len(lod.proxies))
+        for p in lod.proxies:
+            out += _asciiz(p.name) + _floats(p.transform)
+            out += struct.pack("<2I2i", p.sequence_id, p.named_selection_index,
+                               p.bone_index, p.section_index)
+        write_array(out, _ints("I", lod.items), 4, CA_COUNT_LONG)
+        out += _I32.pack(len(lod.bone_links))
+        for links in lod.bone_links:
+            write_array(out, _ints("I", links), 4, CA_COUNT_LONG)
+        if ver == 50:
+            out += _U32.pack(lod.vertex_count)
+        elif ver >= 52:
+            out += struct.pack("<2I", lod.vertex_count, lod.face_area_raw)
+        else:
+            write_array(out, _ints("I", lod.clip_flags), 4, flags | CA_FILL)
+        out += struct.pack("<Q", lod.hints)
+        out += _floats(lod.bbox_min) + _floats(lod.bbox_max) + _floats(lod.bcenter)
+        out += _floats((lod.bradius,))
+        out += _I32.pack(len(lod.textures))
+        for name in lod.textures:
+            out += _asciiz(name)
+        out += _U32.pack(len(lod.materials))
+        for mat in lod.materials:
+            self._material(out, mat)
+        if self.dayz:
+            out += bytes(8)
+        else:
+            es, fmt = (2, "H") if ver < 69 else (4, "I")
+            write_array(out, _ints(fmt, lod.point_to_vertex), es, flags)
+            write_array(out, _ints(fmt, lod.vertex_to_point), es, flags)
+        out += struct.pack("<iIH", len(lod.faces), lod.face_alloc_size, 0)
+        fmt = "I" if ver >= 69 else "H"
+        parts = []
+        for face in lod.faces:
+            parts.append(bytes((len(face),)))
+            parts.append(_ints(fmt, face))
+        out += b"".join(parts)
+        out += _I32.pack(len(lod.sections))
+        for s in lod.sections:
+            out += struct.pack("<5IhIi", s.face_lower_index, s.face_upper_index,
+                               s.min_bone_index, s.bones_count, s.common_points_user_value,
+                               s.common_texture_index, s.common_face_flags, s.material_index)
+            if s.material_index == -1:
+                out.append(s.material_byte & 0xFF)
+            write_array(out, _floats(s.area_over_tex), 4, CA_COUNT_LONG)
+            if ver >= 67:
+                write_array(out, s.v67_data, 44, CA_COUNT_LONG)
+        idx_es, idx_fmt = (2, "H") if ver < 69 else (4, "I")
+        out += _I32.pack(len(lod.named_selections))
+        for ns in lod.named_selections:
+            out += _asciiz(ns.name)
+            write_array(out, _ints(idx_fmt, ns.faces), idx_es, flags)
+            out += _U32.pack(ns.always0)
+            out.append(int(ns.is_sectional) & 0xFF)
+            write_array(out, _ints("I", ns.sections), 4, flags)
+            write_array(out, _ints(idx_fmt, ns.vertices), idx_es, flags)
+            write_array(out, ns.weights, 1, flags)
+        out += _I32.pack(len(lod.properties))
+        for key, value in lod.properties:
+            out += _asciiz(key) + _asciiz(value)
+        out += _I32.pack(len(lod.frames))
+        for frame in lod.frames:
+            out += _floats((frame.time,))
+            raw = b"".join(_V3.pack(*p) for p in frame.points)
+            write_array(out, raw, 12, CA_COUNT_LONG)
+        out += struct.pack("<3I", lod.icon_color, lod.selected_color, lod.special)
+        out.append(lod.vertex_bone_ref_is_simple & 0xFF)
+        table = len(out)
+        out += bytes(4)
+        self._vertex_table(out, lod)
+        out[table:table + 4] = _U32.pack(len(out) - table)
+        if ver >= 67:
+            out += _U32.pack(lod.end_zero)
+            if ver >= 68:
+                out.append(int(lod.end_bool) & 0xFF)
+
+    def _vertex_table(self, out: bytearray, lod: OdolLod) -> None:
+        ver, flags = self.version, self.flags
+        if ver >= 50:
+            write_array(out, _ints("I", lod.clip_flags), 4, flags | CA_FILL)
+
+        def uvset(uv: OdolUVSet) -> None:
+            if ver > 43:
+                out.extend(uv.header or _floats((uv.min_u, uv.min_v, uv.max_u, uv.max_v)))
+                write_array(out, uv.raw, 4, flags | CA_FILL)
+            else:
+                write_array(out, uv.raw, 8, flags | CA_FILL)
+
+        uvset(lod.uv_sets[0] if lod.uv_sets else OdolUVSet())
+        # (a stored count of 0 is read as 1, and written back as that)
+        out += _U32.pack(max(len(lod.uv_sets), 1))
+        if len(lod.uv_sets) == 2:
+            uvset(lod.uv_sets[1])
+        write_array(out, lod.points_raw, 12, flags)
+        if flags & CA_LZO:
+            write_array(out, lod.normals_raw, 4, flags | CA_FILL)
+            write_array(out, lod.minmax_raw, 8, flags)
+        else:
+            write_array(out, lod.normals_raw, 12, flags | CA_FILL)
+            write_array(out, lod.minmax_raw, 24, flags)
+        write_array(out, lod.vertex_bone_refs, 12, flags)
+        write_array(out, lod.neighbor_bone_refs, 32, flags)
+
+    # -- materials ---------------------------------------------------------
+    def _material(self, out: bytearray, m: OdolMaterial) -> None:
+        t = m.type
+        out += _asciiz(m.name) + _U32.pack(t)
+        out += _floats(m.emissive) + _floats(m.ambient) + _floats(m.diffuse)
+        out += _floats(m.forced_diffuse) + _floats(m.specular)
+        dayz = self.dayz
+        if dayz:
+            out += _floats(m.dayz["specular_a"]) + _floats(m.dayz["specular_b"])
+        out += _floats(m.specular2) + _floats((m.specular_power,))
+
+        def classic() -> None:
+            out.extend(struct.pack("<3Ii", m.pixel_shader, m.vertex_shader, m.fog_mode,
+                                   m.main_light))
+            out.extend(_asciiz(m.surface_file))
+            out.extend(struct.pack("<2I", m.n_render_flags, m.render_flags))
+
+        def dayz_tail() -> None:
+            out.extend(struct.pack("<2I", m.pixel_shader, m.vertex_shader))
+            if t < 18:
+                out.extend(struct.pack("<iI", m.main_light, m.fog_mode))
+            else:
+                out.extend(struct.pack("<Ii", m.fog_mode, m.main_light))
+            out.extend(_asciiz(m.surface_file))
+            out.extend(struct.pack("<2I", m.n_render_flags, m.render_flags))
+
+        if not dayz:
+            classic()
+        elif t < 16:
+            dayz_tail()
+        else:
+            out += _floats(m.dayz["specular_c"])
+            out += _floats((m.dayz["specular_power_a"], m.dayz["specular_power_b"]))
+            if t == 16:
+                classic()
+            if t >= 18:
+                out += struct.pack("<2I", m.dayz["long_a"], m.dayz["long_b"])
+                for key in ("projection_a", "projection_b"):
+                    ind, vec = m.dayz[key]
+                    out += _I32.pack(ind)
+                    if t > 18:
+                        out += _floats(vec)
+                if t >= 19:
+                    out += _U32.pack(m.dayz["long_c"])
+                    if t == 20:
+                        out += _U32.pack(m.dayz["long_d"])
+            if t != 16:
+                dayz_tail()
+        out += struct.pack("<2I", len(m.stage_textures), len(m.stage_transforms))
+        for st in m.stage_textures:
+            self._stage(out, st, t >= 11)
+        for raw in m.stage_transforms:
+            out += raw
+        if t != 9 and len(m.all_stages) > len(m.stage_textures):
+            self._stage(out, m.all_stages[-1], t != 10)
+
+    @staticmethod
+    def _stage(out: bytearray, st: OdolStageTexture, with_env: bool) -> None:
+        out += _U32.pack(st.filter) + _asciiz(st.texture) + _U32.pack(st.stage_id)
+        if with_env:
+            out.append(int(st.use_world_env_map) & 0xFF)

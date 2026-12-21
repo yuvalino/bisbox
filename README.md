@@ -26,8 +26,9 @@ Python 3.11 or newer.
 pip install bisbox
 ```
 
-This puts six commands on your path: `makepbo`, `extractpbo`, `rapify`,
-`derap`, `pboproject` and `bisbox`.
+This puts eleven commands on your path: `makepbo`, `extractpbo`, `rapify`,
+`derap`, `pboproject`, `dep3d`, `dewrp`, `depew`, `convertwrp`, `moveobject`
+and `bisbox`.
 
 To work on bisbox itself, clone the repo and run `pip install -e .` in it.
 
@@ -40,6 +41,11 @@ To work on bisbox itself, clone the repo and run `pip install -e .` in it.
 | `rapify [options] file [output]` | Text config (`config.cpp`, `.rvmat`, `mission.sqm`) to binarised |
 | `derap [options] file [output]` | Binarised config back to text |
 | `pboproject [options] folder` | Full build: check, binarise, pack, sign |
+| `dep3d [options] model\|folder` | Inspect a P3D model: LODs, textures, properties; edit and rewrite it |
+| `dewrp [options] world\|folder` | Inspect a WRP world: size, objects, land classes; write `layers.cfg` |
+| `depew [options] project [text]` | Inspect a Visitor PEW project; export, import and remove objects; make a WRP |
+| `convertwrp [options] world [type]` | Convert a WRP to another WRP type or to a PEW project, and a PEW to a WRP |
+| `moveobject [options] file\|folder [from to]` | List or rename the file references inside models, worlds, projects and materials |
 | `bisbox build [options] [folder]` | `pboproject` on the current folder, with the settings of its `bisbox.toml` |
 | `bisbox config show\|path [folder]` | Show the settings a build starts from, and the config files read |
 
@@ -199,16 +205,17 @@ often meets:
 | PBO (stored and compressed entries, header properties, SHA-1 trailer) | yes | yes |
 | Rapified configs (`raP`), with the config preprocessor | yes | yes |
 | P3D, editable (MLOD) | yes | yes |
-| P3D, binarised (ODOL 40–58, 73, 75, including DayZ 54–56) | yes | no |
+| P3D, binarised (ODOL 40–58, 73, 75, including DayZ 54–56) | yes | rewrite of a model that was read |
 | WRP, editable (4WVR, 8WVR, 0WZD, 1WZD) | yes | yes |
-| WRP, binarised (OPRW 2–29 and DayZ's 32) | yes | no |
+| WRP, binarised (OPRW 2–29 and DayZ's 32) | yes | rewrite in its own version, uncompressed |
+| Visitor projects (PEW: POSEW 58, 59, 60) | yes | yes |
 | RTM animations, plain and binarised | yes | yes |
 | WSS / WAV sound | yes | yes |
 | PAA / PAC textures and `texHeaders.bin` | yes | yes |
 | `.bikey`, `.biprivatekey`, `.bisign` | yes | public key from a private key only; signing is left to `dsSignFile` |
 
-Not implemented yet: Visitor project files (`.pew`), encrypted PBOs (`.ebo`),
-and writing binarised models or terrains (that is binarize's job).
+Not implemented yet: encrypted PBOs (`.ebo`), and binarising models or
+terrains from their editable form (that is binarize's job).
 
 ## Using it from Python
 

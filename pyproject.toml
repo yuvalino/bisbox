@@ -35,6 +35,11 @@ extractpbo = "bisbox.tools.extractpbo:main"
 rapify = "bisbox.tools.rapify:main"
 derap = "bisbox.tools.derap:main"
 pboproject = "bisbox.tools.pboproject:main"
+dep3d = "bisbox.tools.dep3d:main"
+dewrp = "bisbox.tools.dewrp:main"
+depew = "bisbox.tools.depew:main"
+convertwrp = "bisbox.tools.convertwrp:main"
+moveobject = "bisbox.tools.moveobject:main"
 bisbox = "bisbox.tools.cli:main"
 
 [tool.setuptools.packages.find]

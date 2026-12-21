@@ -39,6 +39,7 @@ from ._p3d_odol import (
     OdolLod,
     OdolModel,
     OdolReader,
+    OdolWriter,
     OdolSkeleton,
     P3dError,
     P3dTextError,
@@ -355,6 +356,11 @@ class _P3dIO:
             self.io_callbackerr("\n***warning***%s:%s\n" % (self._opened, text))
             if errors & mask:
                 raise P3dError(11, "this warning is set as an error\n")
+
+    def io_write_file(self, name: str, text: str, bom: int = 0) -> int:
+        """Write a text file (UTF-8, with a BOM when ``bom`` and not plain ASCII)."""
+        from .strings import FileStringW
+        return int(bool(FileStringW().fs_write_file(text, bom, name)))
 
     def io_Close(self) -> None:
         self._data = None
@@ -1053,6 +1059,7 @@ class DeP3d:
         self._names: Optional[Iterator] = None
         self._name_flags = 0
         self._name_source: Optional[tuple] = None
+        self._name_slot: Optional[tuple] = None
         self._selection_names: Optional[Iterator[str]] = None
 
     # -- life cycle ---------------------------------------------------------
@@ -1183,7 +1190,14 @@ class DeP3d:
             self._n_lods = r.u32()
             return 0
         if mime != "ODOL":
-            raise P3dError(11, "\n%s: bad header\n" % self._io._opened)
+            # The message does not show the whole header: what gets printed
+            # is the tail of the four header characters, from the first one
+            # that does not match "ODOL" (case ignored).
+            raw = r.data[r.pos - 4:r.pos] + b"\0"
+            at = 0
+            while raw[at] and bytes((raw[at],)).lower() == b"odol"[at:at + 1]:
+                at += 1
+            raise P3dError(11, "\n%s: bad header\n" % _cstr(raw[at + 1:]))
         version = r.u32()
         self._type = version
         if version >= 58:
@@ -1465,8 +1479,19 @@ class DeP3d:
         there is nothing to delete; MLODs always answer 40)."""
         if self._odol is None or not 0 <= index < len(self._lods):
             return 40
-        del self._lods[index]
+        # the LOD is unlinked and the per-LOD tables lose its entry
+        odol = self._odol
+        gone = self._lods.pop(index).index
         self._n_lods -= 1
+        count = len(odol.resolutions)
+        tables = [odol.resolutions, odol.lod_start, odol.lod_end, odol.face_indicators,
+                  odol.animations.anims2bones, odol.info.preferred_shadow_lods]
+        for table in tables:
+            if len(table) == count and 0 <= gone < count:
+                del table[gone]
+        for lod in self._lods:
+            if lod.index > gone:
+                lod.index -= 1
         return 0
 
     # -- properties ------------------------------------------------------------
@@ -1611,34 +1636,34 @@ class DeP3d:
             if mlod:
                 for face in lod.faces:
                     if face.material:
-                        yield face.material, None
+                        yield face.material, (face, "material", None)
             else:
                 for mat in lod.materials:
                     if mat.name:
-                        yield mat.name, None
+                        yield mat.name, (mat, "name", None)
         if not mlod:
             # 2. surface files and 3. the stage textures baked into the materials
             for lod in lods:
                 for mat in lod.materials:
                     if mat.surface_file and mat.surface_file[0] != "#":
-                        yield mat.surface_file, None
+                        yield mat.surface_file, (mat, "surface_file", None)
             for lod in lods:
                 for mat in lod.materials:
                     for stage in mat.all_stages:
                         if "\\" in stage.texture:
-                            yield stage.texture, None
+                            yield stage.texture, (stage, "texture", None)
         # 4. textures
         for lod in lods:
             if mlod:
                 for face in lod.faces:
                     if "\\" in face.texture:
-                        yield face.texture, None
+                        yield face.texture, (face, "texture", None)
             else:
-                for tex in lod.textures:
+                for i, tex in enumerate(lod.textures):
                     if "\\" in tex:
-                        yield tex, None
+                        yield tex, (lod.textures, None, i)
         if mlod and self._mlods is not None and self._mlods.default_path:
-            yield self._mlods.default_path, None
+            yield self._mlods.default_path, (self._mlods, "default_path", None)
         if flags & 4:
             return
         # 5. proxies
@@ -1684,10 +1709,28 @@ class DeP3d:
             return None
         for name, source in self._names:
             if self._name_flags & 8 or name[:1] != "#":
-                if source is not None:
+                # two items: a proxy (only renamed through its normalised
+                # name); three: a string stored in the model as returned
+                self._name_slot = None
+                if source is not None and len(source) == 2:
                     self._name_source = source
+                else:
+                    self._name_slot = source
                 return name
         return None
+
+    def _set_current_filename(self, name: str) -> None:
+        """Store ``name`` over the file name the enumeration returned last
+        (it is edited in place).  Proxies are left alone: what the
+        enumeration returns for them is a copy."""
+        slot = self._name_slot
+        if slot is None:
+            return
+        obj, attr, index = slot
+        if attr is None:
+            obj[index] = name
+        else:
+            setattr(obj, attr, name)
 
     def p3d_GetAsciizFilenames(self, flags: int = 0) -> Optional[str]:
         """Same enumeration as :meth:`p3d_GetGenStringFilenames`."""
@@ -2119,6 +2162,123 @@ class DeP3d:
         return "".join(out)
 
     # -- writing -----------------------------------------------------------------------
+    def _origami(self, out: bytearray, target: int) -> int:
+        """A binarised model as "origami": its Geometry LOD written twice as
+        P3DM, once as LOD 1.0 and once as itself (without one, the lowest LOD
+        up to 100 as itself and as Geometry).  Textures, materials and
+        proxies are dropped (also from the loaded model)."""
+        if target != 6:
+            return 14
+        lods = self._lods
+        order = sorted(range(len(lods)), key=lambda i: lods[i].resolution)
+        lod = next((lods[i] for i in order if lods[i].resolution == _GEOMETRY), None)
+        if lod is not None:
+            wanted = (1.0, lod.resolution)
+        else:
+            lod = next((lods[i] for i in order if lods[i].resolution <= 100.0), None)
+            if lod is None:
+                self._io.io_callbackerr("cannot be converted to origami. There is no geolod\r\n")
+                return 14
+            wanted = (lod.resolution, _GEOMETRY)
+        del lod.proxies[:]
+        del lod.textures[:]
+        del lod.materials[:]
+        for resolution in wanted:
+            if not self._origami_lod(out, lod, resolution):
+                return 14
+        return 0
+
+    def _origami_lod(self, out: bytearray, lod: OdolLod, resolution: float) -> bool:
+        info = self._odol.info
+        n_points = len(lod.points)
+        n_faces = len(lod.faces)
+        normals = lod.normals
+        # (only the first normal decides whether there are any)
+        n_normals = len(normals) if normals and any(c != 0.0 for c in normals[0]) else 0
+        out += b"P3DM" + struct.pack("<6I", 28, 256, n_points, n_normals, n_faces, 0)
+        cx, cy, cz = info.bounding_center
+        clip = lod.clip_flags
+        for i, (x, y, z) in enumerate(lod.points):
+            flags = (clip[i] >> 8) & 0xFF if i < len(clip) else 0
+            out += struct.pack("<3fI", _f32(x + cx), _f32(y + cy), _f32(z + cz), flags)
+        for i in range(n_normals):
+            out += struct.pack("<3f", *normals[i])
+        uv_tables = []
+        for uv in lod.uv_sets:
+            table = uv.coords()
+            if not table:
+                break
+            uv_tables.append(table)
+        uv = uv_tables[0] if uv_tables else None
+        offset = 0
+        for face in lod.faces:
+            if not any(s.face_lower_index <= offset < s.face_upper_index for s in lod.sections):
+                raise P3dError(4, "something wrong in lodsections\r\n")
+            offset += 8 if len(face) == 3 else 10
+            if uv is None:
+                return False
+            out += struct.pack("<I", len(face))
+            for v in reversed(face):
+                out += struct.pack("<2I2f", v, v, uv[v][0], uv[v][1])
+            if len(face) == 3:
+                out += bytes(16)
+            # flags, then the (dropped) texture and material names
+            out += bytes(6)
+        out += b"TAGG"
+
+        def tagg(name: str, size: int) -> bool:
+            out.append(1)
+            out.extend(name.encode("latin-1", "replace") + b"\0")
+            out.extend(struct.pack("<I", size & 0xFFFFFFFF))
+            kind = MlodTagg(name).GetTaggType()
+            if kind == 0:
+                return size == 0
+            if kind == 1:
+                return size == 128
+            if kind == 4:
+                return not size & 3
+            if kind == 5:
+                return size >= 4 and not (size - 4) & 7
+            return kind == 10
+
+        if resolution == _GEOMETRY:
+            if not tagg("#Mass#", 4 * n_points):
+                return False
+            if n_points:
+                out += struct.pack("<f", _f32(info.mass / n_points)) * n_points
+        for key, value in lod.properties:
+            if not tagg("#Property#", 128):
+                return False
+            out += key.encode("latin-1", "replace")[:64].ljust(64, b"\0")
+            out += value.encode("latin-1", "replace")[:64].ljust(64, b"\0")
+        for sel in lod.named_selections:
+            if sel.weights:
+                if not tagg(sel.name, len(sel.weights)):
+                    return False
+                out += sel.weights
+                continue
+            if not tagg(sel.name, n_faces + n_points):
+                return False
+            marks = bytearray(n_points)
+            for i in sel.vertices:
+                marks[i] = 1
+            out += marks
+            marks = bytearray(n_faces)
+            for i in sel.faces:
+                marks[i] = 1
+            out += marks
+        for index, table in enumerate(uv_tables):
+            if not tagg("#UVSet#", 32 * lod.n_quads + 24 * lod.n_triangles + 4):
+                return False
+            out += struct.pack("<I", index)
+            for face in lod.faces:
+                for v in reversed(face):
+                    out += struct.pack("<2f", *table[v])
+        if not tagg("#EndOfFile#", 0):
+            return False
+        out += struct.pack("<f", resolution)
+        return True
+
     def Create(self, path: PathLike, p3d_type: int = -1) -> int:
         """Same as :meth:`p3d_Create`."""
         return self.p3d_Create(path, p3d_type)
@@ -2131,9 +2291,8 @@ class DeP3d:
         19 (string too long for SP3X), 20 (an MLOD cannot be written as that
         type; this leaves a header-only file behind).
 
-        Only an MLOD model can be written here: binarised models (ODOL output
-        and the type 6 ODOL -> MLOD "origami" conversion) raise
-        NotImplementedError.
+        A binarised model is written back as ODOL; type 6 is the ODOL -> MLOD
+        "origami" conversion.
 
         ``path`` may be a ``pbo_entry`` (``pbe_load_entry_from_file``): the
         model then goes through a temporary file into the entry and the
@@ -2154,8 +2313,6 @@ class DeP3d:
                     pass
         path = os.fspath(path)
         target = self._type if p3d_type == -1 else p3d_type
-        if self._mlods is None:
-            raise NotImplementedError("DeP3d::p3d_Create: writing a binarised model")
 
         def action() -> int:
             n = self._n_lods
@@ -2173,11 +2330,16 @@ class DeP3d:
                     out += self._prefix.encode("latin-1") + b"\0"
                 out += struct.pack("<I", n)
             rc = 0
-            for lod in self._lods:
+            if self._odol is not None:
+                if target <= 2 or target == 6:
+                    rc = self._origami(out, target)
+                else:
+                    OdolWriter(target, self._dayz).write(out, self._odol)
+            for lod in (self._lods if self._mlods is not None else ()):
                 rc = _write_mlod_lod(out, lod, target) if 0 <= target <= 2 else 20
                 if rc:
                     break
-            if not rc and target == 1:
+            if not rc and target == 1 and self._mlods is not None:
                 raw = self._mlods.default_path.encode("latin-1")
                 if len(raw) > 31:
                     rc = 19

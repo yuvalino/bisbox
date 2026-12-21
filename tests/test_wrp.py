@@ -33,7 +33,7 @@ TB_DWORD = 0x005FF500
 
 
 def build_8wvr(layer=4, ratio=2, cell=40.0, files=('', 'a\\l0.rvmat', 'a\\l1.rvmat'),
-               objects=(('a\\tree.p3d', 5), ('A\\Tree.p3d', 6), ('b\\house.p3d', 7)), magic=b'8WVR',
+               objects=(('a\\tree.p3d', 5), ('a\\tree.p3d', 6), ('b\\house.p3d', 7)), magic=b'8WVR',
                tail=bytes(56), dword=TB_DWORD):
     """8WVR and the files that share its body: 9WBV, 0WZD and (one dword more) 1WZD."""
     m = layer * ratio
@@ -181,7 +181,7 @@ def test_error_strings():
     assert w.ErrorString(32) == 'wrong road sizes detected'
     assert w.ErrorString(13) == 'dll Unknown Error'
     assert w.ErrorString(99) == 'dll Unknown Error'
-    assert w.GetIO() is None
+    assert w.GetIO() is w.GetIO() is not None
 
 
 def test_exit_message():
@@ -272,13 +272,15 @@ def test_8wvr(tmp_path):
     assert w.wrp_get_rvmat_indices_count() == 16 and list(w.wrp_get_rvmat_indices())[:4] == [0, 1, 2, 0]
     assert [f.name for f in w.wrp_get_rvmat()] == ['', 'a\\l0.rvmat', 'a\\l1.rvmat']
     assert w.wrp_get_rvmat_count() == 3 and w.wrp_get_rvmat(1).name == 'a\\l0.rvmat'
-    # templates are collected case-insensitively in order of appearance
+    # templates are the distinct names in order of appearance
     assert [m.name for m in w.wrp_get_object_index()] == ['a\\tree.p3d', 'b\\house.p3d']
     assert w.wrp_get_object_index_count() == 2
     assert w.wrp_get_object_count() == 3
     obj = w.wrp_get_object(1)
-    assert (obj.id, obj.model_index, obj.name, obj.position) == (6, 0, 'A\\Tree.p3d', (10.0, 1.0, 20.0))
-    assert w.wrp_get_object_name(2) == 'b\\house.p3d' and w.wrp_get_object(3) is None
+    assert (obj.id, obj.model_index, obj.name, obj.position) == (6, 0, 'a\\tree.p3d', (10.0, 1.0, 20.0))
+    # the name is asked for by object id, the object by index
+    assert w.wrp_get_object_name(7) == 'b\\house.p3d' and w.wrp_get_object_name(2) == ''
+    assert w.wrp_get_object(3) is None
     assert w.wrp_get_road_count() == 0 and w.wrp_get_mapinfo_count() == 0
     assert w.wrp_get_geography() is None and w.wrp_peaks_get_count() == 0
     # file walk
@@ -362,8 +364,165 @@ def test_create_roundtrip(tmp_path):
     assert again.wrp_Open(tmp_path / 'eight.wrp') == 0
     assert again.wrp_GetVersion() == 8 and again.wrp_get_object(0).name == 'data3d\\x.p3d'
     assert list(again.wrp_get_elevations()) == list(w.wrp_get_elevations())
-    with pytest.raises(NotImplementedError):
-        w.wrp_CreateFromPew(8, None)
+
+
+def test_create_names_and_progress(tmp_path):
+    lines, cb = collect()
+    w = DeWrp()
+    assert w.wrp_Open(build_8wvr(), 0, cb) == 0
+    del lines[:]
+    # .wrp is added unless the name ends with it; messages show the name as given
+    assert w.wrp_Create(tmp_path / 'my.island_8WVR', 8) == 0 and (tmp_path / 'my.island_8WVR.wrp').exists()
+    assert lines == ['Elevations...\r\n', 'layer indices...\n', 'layer files...\n', 'Objects...\n']
+    assert w.wrp_Create(tmp_path / 'UP.WRP', 8) == 0 and (tmp_path / 'UP.WRP').exists()
+    del lines[:]
+    assert w.wrp_Create(tmp_path / 'x', 24) == WrpError.CANNOT_CONVERT
+    assert lines == ['\n%s DeWrp:Wrp: cannot convert wrp\n' % (tmp_path / 'x')]
+    # the first layer file of an 8WVR is the sea and goes out blank whatever it holds
+    w.wrp_get_rvmat(0).name = 'a\\sea.rvmat'
+    assert w.wrp_Create(tmp_path / 'sea', 8) == 0
+    assert (tmp_path / 'sea.wrp').read_bytes() == build_8wvr()
+
+
+# --------------------------------------------------------------------------------------
+# a terrain from a pew project
+# --------------------------------------------------------------------------------------
+
+def pew_project(dims=(8, 4), shift=1, grid=10.0, materials=('--sea--', 'Grass.rvmat', 'Rock.rvmat', 'sand.rvmat'),
+                data_path='Tut\\Data', **kw):
+    """A project with a layer that is not square, so the direction of its grid shows."""
+    import test_pew as tp
+    width, height = dims[0] >> shift, dims[1] >> shift
+    args = dict(
+        data_path=data_path, grid=grid, dims=dims,
+        heights=[i + 0.5 for i in range(dims[0] * dims[1])],
+        templates=[tp.template(1, 'CA\\Buildings\\House.p3d', 'house', otype=2),
+                   tp.template(5, 'ca\\plants\\Tree One.p3d', 'tree one')],
+        objects=[tp.obj(0, 1, tp.IDENT + ((10.5, 3.0, 20.25),)), tp.obj(1, 5, tp.ROTATED, name='oak'),
+                 tp.obj(2, 0, valid=0), tp.obj(3, 5, tp.ROTATED)],
+        selected='base',
+        layers=[tp.layer_default(shift, 'base', [(64, name, 0) for name in materials],
+                                 [(7 * i + 1) % len(materials) for i in range(width * height)])])
+    args.update(kw)
+    return tp.build_pew(60, **args)
+
+
+def open_pew(data):
+    from bisbox.depbo.pew import DePew
+    pew = DePew()
+    assert pew.pew_Open(data) == 0
+    return pew
+
+
+PEW_MATRICES = ((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.5, 3.0, 20.25),
+                (0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 30.0, 0.0, 40.0))
+
+
+def expected_from_pew():
+    """The 8WVR that is made of :func:`pew_project`, byte by byte."""
+    out = bytearray(b'8WVR' + struct.pack('<4If', 4, 2, 8, 4, 20.0))
+    out += struct.pack('<32f', *[i + 0.5 for i in range(32)])
+    out += struct.pack('<8H', 1, 1, 0, 0, 3, 3, 2, 2)
+    out += struct.pack('<II', 3, 0)
+    for name in (b'tut\\data\\rock.rvmat', b'tut\\data\\sand.rvmat'):
+        out += struct.pack('<I', len(name)) + name + struct.pack('<I', 0)
+    for oid, which, name in ((0, 0, b'ca\\buildings\\house.p3d'), (1, 1, b'ca\\plants\\tree one.p3d'),
+                             (3, 1, b'ca\\plants\\tree one.p3d')):
+        out += struct.pack('<12fII', *PEW_MATRICES[which], oid, len(name)) + name
+    return bytes(out + bytes(56))
+
+
+def test_create_from_pew(tmp_path):
+    pew = open_pew(pew_project())
+    lines, cb = collect()
+    w = DeWrp()
+    assert w.wrp_Open(build_oprw()) == 0            # whatever was open is replaced
+    assert w.wrp_CreateFromPew(8, pew, cb) == 0
+    assert lines == ['...Header\r\n', '...Elevations\r\n', '...layers\r\n', '...Objects\r\n']
+    assert w.wrp_GetVersion() == 8 and w.wrp_UnBinarised() == 1 and w.wrp_IsOFP() == 0
+    assert w.wrp_GetLayerDimensionsPtr() == (4, 2) and w.wrp_GetMapDimensionsPtr() == (8, 4)
+    # the layer cell is the project's grid size times the layer's coarseness
+    assert w.wrp_GetLayerResolution() == 20.0 and w.wrp_GetMapResolution() == 10.0
+    assert w.wrp_MapToLayerRatio() == 2
+    assert list(w.wrp_get_elevations()) == [i + 0.5 for i in range(32)]
+    # row by row in the project, column by column in the terrain
+    assert list(pew.pew_get_layer().indexes) == [1, 0, 3, 2, 1, 0, 3, 2]
+    assert list(w.wrp_get_rvmat_indices()) == [1, 1, 0, 0, 3, 3, 2, 2]
+    # the sea is left out; folder and name are joined and made lower case
+    assert [f.name for f in w.wrp_get_rvmat()] == ['tut\\data\\grass.rvmat', 'tut\\data\\rock.rvmat',
+                                                  'tut\\data\\sand.rvmat']
+    objects = w.wrp_get_object()
+    assert [(o.id, o.model_index, o.name) for o in objects] == [
+        (0, 1, 'ca\\buildings\\house.p3d'), (1, 5, 'ca\\plants\\tree one.p3d'),
+        (3, 5, 'ca\\plants\\tree one.p3d')]
+    assert objects[0].matrix == PEW_MATRICES[0] and objects[2].matrix == PEW_MATRICES[1]
+    assert w.wrp_get_object_index_count() == 0
+    # the names of the project's templates are lowered too
+    assert pew.pew_get_template(1).filename == 'ca\\buildings\\house.p3d'
+    del lines[:]
+    assert w.wrp_Create(tmp_path / 'out', 8) == 0
+    assert lines == ['Elevations...\r\n', 'layer indices...\n', 'layer files...\n', 'Objects...\n']
+    # written, the first material left is blanked, so every index is one material off
+    assert (tmp_path / 'out.wrp').read_bytes() == expected_from_pew()
+    again = DeWrp()
+    assert again.wrp_Open(tmp_path / 'out.wrp') == 0
+    assert [f.name for f in again.wrp_get_rvmat()] == ['', 'tut\\data\\rock.rvmat', 'tut\\data\\sand.rvmat']
+    assert again.wrp_get_object_index_count() == 2 and again.wrp_get_object_count() == 3
+    # the heights are a copy: the project can go
+    pew.Close()
+    assert len(w.wrp_get_elevations()) == 32
+
+
+@pytest.mark.parametrize('dims,shift,grid,layer,cell', [
+    ((8, 8), 0, 12.5, (8, 8), 12.5), ((16, 8), 2, 10.0, (4, 2), 40.0), ((16, 16), 3, 7.5, (2, 2), 60.0),
+    ((32, 32), 5, 1.0, (1, 1), 32.0)])
+def test_create_from_pew_layer_sizes(dims, shift, grid, layer, cell):
+    w = DeWrp()
+    assert w.wrp_CreateFromPew(8, open_pew(pew_project(dims, shift, grid))) == 0
+    assert w.wrp_GetLayerDimensionsPtr() == layer and w.wrp_GetMapDimensionsPtr() == dims
+    assert w.wrp_GetLayerResolution() == cell and w.wrp_GetMapResolution() == grid
+    assert len(w.wrp_get_rvmat_indices()) == layer[0] * layer[1]
+
+
+def test_create_from_pew_materials():
+    w = DeWrp()
+    # no data path: the names as they are; only the sea: nothing
+    assert w.wrp_CreateFromPew(8, open_pew(pew_project(data_path='', materials=('--sea--', 'Dir\\A.rvmat')))) == 0
+    assert [f.name for f in w.wrp_get_rvmat()] == ['dir\\a.rvmat']
+    assert w.wrp_CreateFromPew(8, open_pew(pew_project(materials=('--sea--',)))) == 0
+    assert w.wrp_get_rvmat_count() == 0 and list(w.wrp_get_rvmat_indices()) == [0] * 8
+    # a first layer of the other kind gives blank indexes and no files, and no error
+    import test_pew as tp
+    other = tp.layer_other(1, 'o', range(8), range(8), [1, 2], 0)
+    usual = tp.layer_default(1, 'base', [(1, '--sea--', 0), (64, 'g.rvmat', 0)], [1] * 8)
+    w = DeWrp()
+    assert w.wrp_CreateFromPew(8, open_pew(pew_project(layers=[other, usual]))) == 0
+    assert w.wrp_get_rvmat_count() == 0 and list(w.wrp_get_rvmat_indices()) == [0] * 8
+    assert w.wrp_get_object_count() == 3
+
+
+def test_create_from_pew_refusals(capsys):
+    w = DeWrp()
+    lines, cb = collect()
+    assert w.wrp_CreateFromPew(8, open_pew(pew_project(layers=[])), cb) == 1
+    assert capsys.readouterr().err == 'no pew layers exist\n' and lines == []
+    errors = []
+    w.err_callback = lambda text: errors.append(text) or True
+    assert w.wrp_CreateFromPew(8, open_pew(pew_project(layers=[]))) == 1 and errors == ['no pew layers exist\n']
+    w.err_callback = None
+    pew = open_pew(pew_project())
+    for version in (4, 9, 24, 0):
+        assert w.wrp_CreateFromPew(version, pew, cb) == WrpError.CANNOT_CONVERT
+    assert lines == [] and w.wrp_GetVersion() == 0
+    # a layer more than 32 times coarser than the heights
+    pew.pew_get_layer().shift = 6
+    assert w.wrp_CreateFromPew(8, pew, cb) == WrpError.CANNOT_CONVERT and lines == []
+    # an object whose template is gone ends it there
+    pew = open_pew(pew_project())
+    pew.pew_get_object(1).template_id = 77
+    assert w.wrp_CreateFromPew(8, pew, cb) == WrpError.NO_TEMPLATE == 22
+    assert lines[-1] == '...Objects\r\n' and w.wrp_get_object_count() == 2
+    assert w.ErrorString(22) == 'wrp: no template exists for an object'
 
 
 def test_1wzd(tmp_path):
@@ -381,14 +540,14 @@ def test_1wzd(tmp_path):
     assert list(w.wrp_get_elevations()) == [i * 0.5 for i in range(64)]
     assert list(w.wrp_get_rvmat_indices()) == [i % 3 for i in range(16)]
     assert [f.name for f in w.wrp_get_rvmat()] == ['', 'a\\l0.rvmat', 'a\\l1.rvmat']
-    # the same rules as for an 8WVR: templates are the distinct names, case ignored
+    # the same rules as for an 8WVR: templates are the distinct names
     assert w.wrp_get_object_count() == 3 and w.wrp_get_object_index_count() == 2
     objs = w.wrp_get_object()
     assert [(o.id, o.model_index, o.name, o.extra) for o in objs] == [
-        (5, 0, 'a\\tree.p3d', TB_DWORD), (6, 0, 'A\\Tree.p3d', TB_DWORD + 1),
+        (5, 0, 'a\\tree.p3d', TB_DWORD), (6, 0, 'a\\tree.p3d', TB_DWORD + 1),
         (7, 1, 'b\\house.p3d', TB_DWORD + 2)]
     assert objs[2].matrix == (*IDENT, 20.0, 1.0, 40.0) and objs[2].position == (20.0, 1.0, 40.0)
-    assert w.wrp_get_object_name(1) == 'A\\Tree.p3d'
+    assert w.wrp_get_object_name(6) == 'a\\tree.p3d' and w.wrp_get_object_name(1) == ''
     # what the build pipeline asks for: 13 then 0 until None
     assert w.wrp_GetFilenames(13) == 'a\\tree.p3d'
     assert w.wrp_GetFilenames(0) == 'b\\house.p3d' and w.wrp_GetFilenames(0) is None
@@ -604,10 +763,10 @@ def test_oprw_faults():
     assert w.wrp_Open(build_oprw(24, land=1), 0, cb) == 11
     assert any('makes detection of a dayz vs arma2 wrp impossible' in line for line in lines)
     assert w.wrp_Open(build_oprw(25, land=1), 0, cb) == 0
-    # vbs2 and the body of DayZ's OPRW 32 are out of reach
+    # a DayZ OPRW 32 without its cell image, a vbs2 one that stops in its table
     head = struct.pack('<4If', 4, 4, 8, 8, 10.0)
     assert w.wrp_Open(b'OPRW' + struct.pack('<IQB', 32, 1, 0) + head + bytes(64), 0, cb) == 11
-    assert w.wrp_Open(b'OPRW' + struct.pack('<I', 33) + head + bytes(64), 0, cb) == 11
+    assert w.wrp_Open(b'OPRW' + struct.pack('<I', 33) + head + bytes(64), 0, cb) == WrpError.PREMATURE_EOF
 
 
 def test_oprw_id_width_is_detected():
@@ -646,11 +805,21 @@ def test_ofp_oprw3():
     lines, cb = collect()
     out[-4:] = struct.pack('<I', 1)
     assert w.wrp_Open(bytes(out), 0, cb) == 11 and any('ofp always1 not 1' in line for line in lines)
-    # a damaged LZSS checksum is a compression error
+    # a damaged LZSS checksum: a message, not an error code
+    out[-4:] = struct.pack('<I', 0xFFFFFFFF)
     broken = bytearray(out)
     first = 24 + len(lzss_compress(bytes(4 * n)))
     broken[first - 1] ^= 0xFF
-    assert w.wrp_Open(bytes(broken), 0, cb) == WrpError.COMPRESSION
+    del lines[:]
+    assert w.wrp_Open(bytes(broken), 0, cb) == 11
+    assert lines[-1] == '\n<memory>: lzss compression error\n'
+    # the checksum may be the sum of the bytes as signed chars too
+    high = bytes([200]) * n
+    start = bytes(out).index(lzss_compress(bytes([3]) * n))
+    signed = lzss_compress(high)[:-4] + struct.pack('<I', (200 - 256) * n & 0xFFFFFFFF)
+    other = bytes(out[:start]) + signed + bytes(out[start + len(lzss_compress(bytes([3]) * n)):])
+    assert w.wrp_Open(other, 0, cb) == 0 and set(w.wrp_get_cell_env_sounds()) == {200}
+    assert w.wrp_Open(other.replace(signed, signed[:-4] + struct.pack('<I', 5)), 0, cb) == 11
 
 
 # --------------------------------------------------------------------------------------
@@ -706,7 +875,7 @@ def test_enfi_cell_image():
         wrpmod._decode_enfi(bytes(wrong))
 
 
-def test_oprw32_dayz():
+def test_oprw32_dayz(tmp_path):
     ramp = [(x + y) % 7 for y in range(64) for x in range(64)]
     data = build_oprw(32, wide_ids=True, road_cell=6, enfi=build_enfi(8, 8, [ramp]))
     lines, cb = collect()
@@ -737,8 +906,9 @@ def test_oprw32_dayz():
     assert w.wrp_get_mapinfo_count() == 2 and w.wrp_get_mapinfo(0).object_id == 5
     assert w.wrp_filenames(13) == ['t\\tree.p3d', 't\\road.p3d', 't\\fuel.p3d', 't\\road.p3d']
     assert w.wrp_filenames(0x11) == ['t\\l0.rvmat', 't\\l1.rvmat']
-    # nothing binarised is written
-    assert w.wrp_Create(os.devnull, 32) == WrpError.CANNOT_CONVERT
+    # a binarised terrain is only written as the version it was read as
+    assert w.wrp_Create(tmp_path / 'x.wrp', 32) == 0
+    assert w.wrp_Create(tmp_path / 'y.wrp', 25) == WrpError.CANNOT_CONVERT
 
 
 def test_oprw32_dayz_bigger_and_broken():
@@ -764,7 +934,8 @@ def test_oprw32_dayz_bigger_and_broken():
     small = build_oprw(32, wide_ids=True, enfi=b'ENFX' + bytes(40))
     assert w.wrp_Open(small) == 11 and 'not an ENFI block' in lines[-1]
     assert w.wrp_UnBinarised(small) == 0
-    assert w.wrp_Open(data[:len(data) // 2]) == WrpError.PREMATURE_EOF
+    # cut inside an LZO stream
+    assert w.wrp_Open(data[:len(data) // 2]) == 11 and lines[-1] == '\n<memory>: lzo compression error\n'
 
 
 # --------------------------------------------------------------------------------------
@@ -1067,3 +1238,243 @@ def test_real_arma3_terrain_from_pbo():
     assert len(w.wrp_get_geography()) == 256 * 256
     assert w.wrp_get_rvmat_count() == 65 and max(w.wrp_get_rvmat_indices()) < 65
     assert all(n.lower().endswith('.rvmat') for n in w.wrp_filenames(0x11))
+
+
+# --------------------------------------------------------------------------------------
+# details of the reader
+# --------------------------------------------------------------------------------------
+
+def test_templates_need_the_same_character_sum():
+    """Two spellings are one template only when their characters add up to the same."""
+    names = ('a\\tree.p3d', 'A\\Tree.p3d', 'a\\Tree.p3d', 'A\\tree.p3d', 'a\\tree.p3d')
+    objects = tuple((name, 10 + i) for i, name in enumerate(names))
+    for src in (build_8wvr(objects=objects), build_8wvr(objects=objects, magic=b'1WZD'),
+                build_4wvr(objects=objects)):
+        w = DeWrp()
+        assert w.wrp_Open(src) == 0
+        assert [m.name for m in w.wrp_get_object_index()] == ['a\\tree.p3d', 'A\\Tree.p3d', 'a\\Tree.p3d']
+        # an object goes by the name of its template
+        assert [(o.model_index, o.name) for o in w.wrp_get_object()] == [
+            (0, 'a\\tree.p3d'), (1, 'A\\Tree.p3d'), (2, 'a\\Tree.p3d'), (2, 'a\\Tree.p3d'), (0, 'a\\tree.p3d')]
+        assert w.wrp_get_object_name(13) == 'a\\Tree.p3d'
+
+
+def test_object_name_is_asked_by_id():
+    w = DeWrp()
+    assert w.wrp_get_object_name(10) == ''
+    assert w.wrp_Open(build_oprw(24)) == 0
+    assert [o.id for o in w.wrp_get_object()] == [10, 11, 12]
+    assert w.wrp_get_object_name(11) == 't\\road.p3d' and w.wrp_get_object_name(12) == 't\\fuel.p3d'
+    assert w.wrp_get_object_name(0) == '' and w.wrp_get_object_name(1) == ''
+
+
+def test_first_layer_index_out_of_range_is_reported():
+    bad = bytearray(build_8wvr())
+    at = 24 + 64 * 4
+    struct.pack_into('<3H', bad, at + 4, 7, 9, 8)
+    lines, cb = collect()
+    assert DeWrp().wrp_Open(bytes(bad), 0, cb) == WrpError.ILLEGAL_LAYER_INDEX
+    assert 'Max index is 3, this index is 7\n' in lines
+    # a 4WVR may use 0xFFFF
+    ofp = bytearray(build_4wvr())
+    struct.pack_into('<2H', ofp, 12 + 2 * 16, 0xFFFF, 600)
+    del lines[:]
+    assert DeWrp().wrp_Open(bytes(ofp), 0, cb) == WrpError.ILLEGAL_LAYER_INDEX
+    assert 'Max index is 512, this index is 600\n' in lines
+    struct.pack_into('<2H', ofp, 12 + 2 * 16, 0xFFFF, 1)
+    assert DeWrp().wrp_Open(bytes(ofp), 0, cb) == 0
+
+
+def test_negative_counts_run_into_the_end():
+    good = build_oprw(24)
+    files = struct.pack('<I', 3) + b'\0\0t\\l0.rvmat'
+    models = struct.pack('<I', 3) + b't\\tree.p3d\0'
+    land = struct.pack('<I', 2) + b'FuelStation\0'
+    for count in (files, models, land):
+        at = good.index(count)
+        w = DeWrp()
+        w.err_callback = lambda text: True
+        assert w.wrp_Open(good[:at] + struct.pack('<i', -1) + good[at + 4:]) in (
+            WrpError.PREMATURE_EOF, WrpError.GENERIC)
+    # the parts of a road cell
+    net = struct.pack('<I', 1) + struct.pack('<H', 2) + struct.pack('<6f', 1, 2, 3, 4, 5, 6)
+    at = good.index(net)
+    w = DeWrp()
+    w.err_callback = lambda text: True
+    assert w.wrp_Open(good[:at] + struct.pack('<i', -3) + good[at + 4:]) != 0
+
+
+def test_land_class_position_must_be_floats():
+    good = build_oprw(25)
+    at = good.index(b'FuelStation\0t\\fuel.p3d\0') + 23
+    for bits in (0x7FC00000, 0x7F800000, 0xFF800000, 0x00000001, 0x80FFFFFF):
+        lines, cb = collect()
+        bad = good[:at + 4] + struct.pack('<I', bits) + good[at + 8:]
+        assert DeWrp().wrp_Open(bad, 0, cb) == WrpError.GENERIC
+        assert lines[-3:] == ['posn is not a float\r\n',
+                              '\ncannot detect if wrp land classes are dayz or arma\n',
+                              '\n<memory> DeWrp:Generic Error\n']
+    for bits in (0, 0x80000000, 0x01000000, 0x7F7FFFFF):
+        assert DeWrp().wrp_Open(good[:at + 4] + struct.pack('<I', bits) + good[at + 8:]) == 0
+
+
+def test_road_part_with_too_many_connections():
+    good = build_oprw(24, road_cell=6)
+    old = struct.pack('<I', 1) + struct.pack('<H', 2) + struct.pack('<6f', 1, 2, 3, 4, 5, 6) + b'\x01\x02'
+    new = struct.pack('<I', 1) + struct.pack('<H', 5) + struct.pack('<15f', *range(15)) + bytes(5)
+    at = good.index(old)
+    size = good.rindex(struct.pack('<I', 999), 0, at) + 4
+    bad = bytearray(good[:at] + new + good[at + len(old):])
+    struct.pack_into('<I', bad, size, struct.unpack_from('<I', bad, size)[0] + len(new) - len(old))
+    lines, cb = collect()
+    # cell 6 of a 4 x 4 layer: outer index 1, inner index 2, named inner first
+    assert DeWrp().wrp_Open(bytes(bad), 0, cb) == WrpError.GENERIC
+    assert lines[-2:] == ['unusual number of connection Points (5) in road cell @ 2,1 for t\\road.p3d\n',
+                          '\n<memory> DeWrp:Generic Error\n']
+    w = DeWrp()
+    assert w.wrp_Open(good) == 0
+    assert [(c.x, c.y) for c in w.wrp_get_roadxy()] == [(1, 2)]
+
+
+def test_packed_grid_error_codes():
+    """A tree that goes deeper than the grid: 20 for the first grids, 19 for the offsets."""
+    deep = b'\x01' + struct.pack('<H', 1) * 12
+    good = build_oprw(24)
+    w = DeWrp()
+    w.err_callback = lambda text: True
+    assert w.wrp_Open(good[:28] + deep + good[33:]) == WrpError.COMPRESSION
+    at = good.index(struct.pack('<I', 3 * 60) + b'\0' + bytes(4)) - 5
+    assert w.wrp_Open(good[:at] + deep + good[at + 5:]) == WrpError.BAD_PACKED_GRID
+
+
+def test_lzo_error_is_a_message():
+    data = bytearray(build_oprw(24, layer=32))
+    stream = lzo1x_compress_stored(bytes([7]) * (64 * 64))
+    at = bytes(data).index(stream)
+    data[at] = 0x10                     # a match before any output
+    lines, cb = collect()
+    assert DeWrp().wrp_Open(bytes(data), 0, cb) == 11
+    assert lines[-1] == '\n<memory>: lzo compression error\n'
+
+
+def build_1wvr(objects=(('data3d\\strom.p3d', 90.0),), nets=(), end=True, tail=b''):
+    out = bytearray(b'1WVR' + struct.pack('<II', 4, 4))
+    out += struct.pack('<16h', *[20 * i for i in range(16)])
+    out += struct.pack('<16H', *[i % 2 for i in range(16)])
+    out += b'data\\a.pac'.ljust(32, b'\0') + b'data\\b.pac'.ljust(32, b'\0') + bytes(32 * 254)
+    for i, (name, heading) in enumerate(objects):
+        out += struct.pack('<4f', 1 + i, 2, 3, heading) + name.encode().ljust(48, b'\0')
+    out += bytes(64)
+    for name, kind, height, points, patch in nets:
+        head = bytearray(name.encode().ljust(24, b'\0'))
+        head += struct.pack('<6I', 13472000, 12571648, 71, 0, 6945712, kind)
+        head += struct.pack('<fffI', 0.0, height, 0.0, 1083179008)
+        for offset, value in patch:
+            struct.pack_into('<I', head, offset, value)
+        out += head
+        for x, z, y, colour in points:
+            out += struct.pack('<4f', x, z, 0.0, y) + bytes(8) + struct.pack('<II', 4625178, colour)
+        out += bytes(32)
+    if end:
+        out += b'EndOfNets'.ljust(64, b'\0')
+    return bytes(out + tail)
+
+
+def test_1wvr_objects_and_road_nets():
+    points = ((2.0, 2.0, 5.0, 7550816), (2.0, 3.0, 5.0, 9963384), (3.0, 3.0, 5.0, 7550816))
+    src = build_1wvr(objects=(('data3d\\strom.p3d', 90.0), ('DATA3D\\Strom.p3d', 0.0)),
+                     nets=(('data3d\\silnice.x', 1, 5.0, points, ()), ('cesta', 2, 1.0, (), ())))
+    w = DeWrp()
+    assert w.wrp_Open(src) == 0
+    assert w.wrp_GetVersion() == 1 and w.wrp_IsOFP() and w.wrp_UnBinarised() == 1
+    assert list(w.wrp_get_elevations())[:3] == [0.0, 1.0, 2.0] and w.wrp_get_rvmat_count() == 256
+    assert [m.name for m in w.wrp_get_object_index()] == ['data3d\\strom.p3d', 'DATA3D\\Strom.p3d',
+                                                         'data3d\\silnice.p3d']
+    assert w.wrp_get_demo_road_net_count() == 2
+    first, second = w.wrp_get_demo_road_net()
+    assert (first.name, first.type, len(first.data), len(first.subnets)) == ('data3d\\silnice.x', 1, 64, 3)
+    assert (first.subnets[1].x, first.subnets[1].z, len(first.subnets[1].data)) == (2.0, 3.0, 32)
+    assert (second.name, second.type, second.subnets) == ('cesta', 2, [])
+    objs = w.wrp_get_object()
+    assert [(o.id, o.model_index) for o in objs] == [(0, 0), (1, 1), (2, 2), (3, 2), (4, 2)]
+    # a plain object: turned by minus its heading, placed in 50 m units
+    assert objs[0].position == (50.0, 100.0, 150.0)
+    assert [round(v, 6) for v in objs[0].matrix[:9]] == [0, 0, 1, 0, 1, 0, -1, 0, 0]
+    assert objs[1].matrix[:9] == (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    # the points of a net: on the ground, turned along the line from the point before
+    assert [o.position for o in objs[2:]] == [(100.0, 0.0, 100.0), (100.0, 0.0, 150.0), (150.0, 0.0, 150.0)]
+    half = 0.5 ** 0.5
+    assert [round(v, 6) for v in objs[2].matrix[:9]] == [round(v, 6) for v in
+                                                         (half, 0, -half, 0, 1, 0, half, 0, half)]
+    assert objs[3].matrix[:9] == (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)      # atan(0 / 1)
+    assert [round(v, 6) for v in objs[4].matrix[:9]] == [0, 0, -1, 0, 1, 0, 1, 0, 0]   # atan(1 / 0)
+    assert w.wrp_filenames(13) == ['data3d\\strom.p3d', 'DATA3D\\Strom.p3d', 'data3d\\silnice.p3d']
+    # no nets at all, a file that ends without the closing name, bytes after it
+    assert w.wrp_Open(build_1wvr()) == 0 and w.wrp_get_demo_road_net() == [] and w.wrp_get_object_count() == 1
+    assert w.wrp_Open(build_1wvr(end=False)) == 0
+    assert w.wrp_Open(build_1wvr(objects=())) == 0 and w.wrp_get_object_count() == 0
+    w.err_callback = lambda text: True
+    assert w.wrp_Open(build_1wvr(tail=b'\0')) == WrpError.RESIDUAL_BYTES
+    assert w.wrp_Open(src[:-70]) == WrpError.PREMATURE_EOF
+
+
+@pytest.mark.parametrize('patch, points, text', [
+    (((24, 1),), (), 'Unknown wvr1 roadnet value'),
+    (((32, 72),), (), '\r\nUnknown wvr1 roadnet value\r\n'),
+    (((44, 3),), (), 'Unknown wvr1 roadnet type'),
+    (((60, 0),), (), 'Unknown wvr1 roadnet int'),
+    ((), ((1.0, 1.0, 5.0, 1),), 'unknown wvr1 color value'),
+    ((), ((1.0, 1.0, 6.0, 7550816),), 'wvr1 tripletY not same'),
+])
+def test_1wvr_road_nets_are_checked(patch, points, text):
+    lines, cb = collect()
+    src = build_1wvr(nets=(('silnice', 0, 5.0, points, patch),))
+    assert DeWrp().wrp_Open(src, 0, cb) == 11
+    assert lines[-1] == '\n<memory>: %s\n' % text
+
+
+def build_vbs(version=33, block=b'vbs block'):
+    """A vbs2 OPRW made from an Arma 2 one: a table after the header, a block for two tables."""
+    plain = build_oprw(24)
+    table = bytearray(128)
+    struct.pack_into('<I', table, 124, len(block))
+    tables = bytes(16) + bytes(64) + struct.pack('<I', 999)        # persistence, hints, max id
+    at = plain.index(tables)
+    map_type = struct.pack('<II', 25, 9) + bytes(24)               # 32 bytes in a vbs2 file
+    body = bytearray(plain[28:at])
+    struct.pack_into('<I', body, len(body) - 4, struct.unpack_from('<I', body, len(body) - 4)[0] + 32)
+    return (b'OPRW' + struct.pack('<I', version) + plain[8:28] + bytes(table) + bytes(136)
+            + struct.pack('<ffB', 1.0, 2.0, 0) + bytes(body) + block + plain[at + 80:] + map_type)
+
+
+@pytest.mark.parametrize('version', [32, 33])
+def test_vbs2_oprw(tmp_path, version):
+    src = build_vbs(version)
+    w = DeWrp()
+    assert w.wrp_Open(src) == 0
+    assert w.wrp_GetVersion() == version and w.wrp_is_dayz() == 0 and w.wrp_get_cell_image() is None
+    assert w.wrp_get_persistent_table() is None and w.wrp_get_subdivision_hints() is None
+    assert len(w.wrp_get_cluttermask()) == 64 and set(w.wrp_get_texture_mapping()) == {7}
+    assert w.wrp_get_object_count() == 3 and w.wrp_get_object(2).flags == 2
+    assert w.wrp_get_road_count() == 1 and w.wrp_get_roadxy()[0].parts[0].types == b'\x01\x02'
+    assert w.wrp_get_land_class_count() == 2 and w.wrp_get_land_class(1).object_id == 101
+    # the forest squares are 32 bytes here, 28 anywhere else
+    assert [(m.type, m.struct_type, len(m.data)) for m in w.wrp_get_mapinfo()] == [(0, 2, 16), (3, 6, 44),
+                                                                                  (25, 7, 32)]
+    assert w.wrp_get_mapinfo_structype(25) == 7 and w.wrp_get_mapinfo_structype(35) == 9
+    out = tmp_path / 'vbs.wrp'
+    assert w.wrp_Create(str(out)) == 0 and out.read_bytes() == src
+    assert w.wrp_Open(src[:300]) == WrpError.PREMATURE_EOF
+    assert w.wrp_Open(src + b'\0') in (WrpError.PREMATURE_EOF, WrpError.RESIDUAL_BYTES)
+
+
+def test_oprw_first_layer_file_is_written_blank(tmp_path):
+    w = DeWrp()
+    assert w.wrp_Open(build_oprw(24)) == 0
+    for number, entry in enumerate(w.wrp_get_rvmat()):
+        entry.name = 't\\new%d.rvmat' % number
+    out = tmp_path / 'named.wrp'
+    assert w.wrp_Create(str(out)) == 0
+    again = DeWrp()
+    assert again.wrp_Open(str(out)) == 0
+    assert [f.name for f in again.wrp_get_rvmat()] == ['', 't\\new1.rvmat', 't\\new2.rvmat']
